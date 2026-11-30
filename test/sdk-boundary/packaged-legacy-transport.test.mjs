@@ -35,7 +35,7 @@ test('generated transport retains exact corrected SDK code with deterministic pr
   await vendorLegacyTransport(directory);
   const output = path.join(directory, 'build/sdk/legacy/server/retained-sdk');
   const provenance = JSON.parse(await readFile(path.join(output, 'provenance.json'), 'utf8'));
-  assert.equal(provenance.version, '1.30.0');
+  assert.equal(provenance.version, '1.32.2');
   for (const name of ['streamableHttp.js', 'webStandardStreamableHttp.js']) {
     const source = await readFile(path.join(sdkRoot, 'dist/esm/server', name), 'utf8');
     const generated = await readFile(path.join(output, name), 'utf8');
@@ -64,7 +64,7 @@ test('generated transport retains exact corrected SDK code with deterministic pr
 for (const [file, mutate, expected] of [
   [
     'package.json',
-    (source) => source.replace('"@modelcontextprotocol/sdk": "1.30.0"', '"@modelcontextprotocol/sdk": "1.32.1"'),
+    (source) => source.replace('"@modelcontextprotocol/sdk": "1.32.2"', '"@modelcontextprotocol/sdk": "1.32.1"'),
     /SDK pin changed/u,
   ],
   [
@@ -76,8 +76,8 @@ for (const [file, mutate, expected] of [
     },
     /Dependency manifest\/lock mismatch/u,
   ],
-  ['patches/@modelcontextprotocol__sdk@1.30.0.patch', (source) => `${source}\n`, /patch changed/u],
-  ['pnpm-lock.yaml', (source) => source.replace(/75c775[0-9a-f]+/u, '0'.repeat(64)), /patch lock changed/u],
+  ['patches/@modelcontextprotocol__sdk@1.32.2.patch', (source) => `${source}\n`, /patch changed/u],
+  ['pnpm-lock.yaml', (source) => source.replace(/0b5c05[0-9a-f]+/u, '0'.repeat(64)), /patch lock changed/u],
   ['pnpm-workspace.yaml', (source) => source.replace('patches/', 'missing/'), /configuration changed/u],
 ]) {
   test(`generation rejects changed ${file}: ${expected}`, async (t) => {
@@ -114,20 +114,20 @@ for (const representation of ['scalar', 'object']) {
   test(`generation accepts ${representation} patch metadata and optional color peers`, async (t) => {
     const directory = await fixture(t);
     await rewriteLock(directory, (document) => {
-      const patchKey = ['patchedDependencies', '@modelcontextprotocol/sdk@1.30.0'];
-      const hash = '75c775371ba4b626db950c68d95331c6e8c9a3949d551aba01d9d1332cb82937';
+      const patchKey = ['patchedDependencies', '@modelcontextprotocol/sdk@1.32.2'];
+      const hash = '0b5c055771b26a57e81429ea2181f294d248e2ba0d251515ffa5c09967c8c2b9';
       document.setIn(
         patchKey,
         representation === 'scalar'
           ? hash
           : {
-              path: 'patches/@modelcontextprotocol__sdk@1.30.0.patch',
+              path: 'patches/@modelcontextprotocol__sdk@1.32.2.patch',
               hash,
             },
       );
       document.setIn(
         ['importers', '.', 'dependencies', '@modelcontextprotocol/sdk', 'version'],
-        `1.30.0(patch_hash=${hash})(supports-color@5.5.0)(zod@4.4.3)`,
+        `1.32.2(patch_hash=${hash})(supports-color@5.5.0)(zod@4.4.3)`,
       );
     });
     await vendorLegacyTransport(directory);
@@ -136,21 +136,21 @@ for (const representation of ['scalar', 'object']) {
 
 for (const [keys, value, expected] of [
   [
-    ['patchedDependencies', '@modelcontextprotocol/sdk@1.30.0'],
+    ['patchedDependencies', '@modelcontextprotocol/sdk@1.32.2'],
     {
-      hash: '75c775371ba4b626db950c68d95331c6e8c9a3949d551aba01d9d1332cb82937',
+      hash: '0b5c055771b26a57e81429ea2181f294d248e2ba0d251515ffa5c09967c8c2b9',
       path: 'wrong.patch',
     },
     /patch lock changed/u,
   ],
   [
     ['importers', '.', 'dependencies', '@modelcontextprotocol/sdk', 'specifier'],
-    '^1.30.0',
+    '^1.32.2',
     /SDK installation lock changed/u,
   ],
   [
     ['importers', '.', 'dependencies', '@modelcontextprotocol/sdk', 'version'],
-    '1.30.0(zod@4.4.3)',
+    '1.32.2(zod@4.4.3)',
     /SDK installation lock changed/u,
   ],
 ]) {

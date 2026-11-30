@@ -1,9 +1,26 @@
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
 const { test } = require('node:test');
+const { parse } = require('yaml');
 const { REQUIRED_CHECKS, createReleaseChecks, validateReleaseChecks } = require('../../scripts/release-checks.cjs');
 
 const sha = 'a'.repeat(40);
 const checks = () => Object.fromEntries(REQUIRED_CHECKS.map((name) => [name, { result: 'success' }]));
+
+test('release gate policy comes from the dispatch revision and uses the tested checkout identity', () => {
+  const { jobs } = parse(fs.readFileSync('.github/workflows/test-and-validate.yml', 'utf8'));
+  const gateSteps = jobs['release-result'].steps;
+  const checkoutSteps = gateSteps.filter((step) => step.uses?.startsWith('actions/checkout@'));
+  assert.deepEqual(
+    checkoutSteps.map((step) => step.with.ref),
+    ['${{ github.sha }}'],
+  );
+  const gate = gateSteps.find((step) => step.run?.includes('createReleaseChecks'));
+  const candidateCheckout = jobs.static.steps.find((step) => step.uses?.startsWith('actions/checkout@'));
+  assert.equal(jobs.static.outputs.checked_out_sha, `\${{ steps.${candidateCheckout.id}.outputs.commit }}`);
+  assert.equal(gate.env.CHECKED_OUT_SHA, '${{ needs.static.outputs.checked_out_sha }}');
+  assert.equal(gate.env.RELEASE_SHA, '${{ inputs.checkout_ref }}');
+});
 
 test('new release records bind all required checks to the candidate without migration verdicts', () => {
   const gates = createReleaseChecks(sha, checks(), sha);

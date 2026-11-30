@@ -1,8 +1,8 @@
 diff --git a/dist/cjs/server/webStandardStreamableHttp.js b/dist/cjs/server/webStandardStreamableHttp.js
-index fc1e159278cbaac333817cb7370c6df12cd20ac9..b8df1602fd0af3a95dd32a9b96cfac1aa9604aad 100644
+index f87ab6bc562b952f69bc8839c173138e19d2e80d..6b4a4a86567abde1eca55d7c3cff53e384233b5f 100644
 --- a/dist/cjs/server/webStandardStreamableHttp.js
 +++ b/dist/cjs/server/webStandardStreamableHttp.js
-@@ -126,7 +126,7 @@ class WebStandardStreamableHTTPServerTransport {
+@@ -128,7 +128,7 @@ class WebStandardStreamableHTTPServerTransport {
          return new Response(JSON.stringify({
              jsonrpc: '2.0',
              error,
@@ -11,7 +11,7 @@ index fc1e159278cbaac333817cb7370c6df12cd20ac9..b8df1602fd0af3a95dd32a9b96cfac1a
          }), {
              status,
              headers: {
-@@ -542,12 +542,14 @@ class WebStandardStreamableHTTPServerTransport {
+@@ -554,12 +554,14 @@ class WebStandardStreamableHTTPServerTransport {
                  // If an Mcp-Session-Id is returned by the server during initialization,
                  // clients using the Streamable HTTP transport MUST include it
                  // in the Mcp-Session-Id header on all of their subsequent HTTP requests.
@@ -28,7 +28,7 @@ index fc1e159278cbaac333817cb7370c6df12cd20ac9..b8df1602fd0af3a95dd32a9b96cfac1a
                  if (protocolError) {
                      return protocolError;
                  }
-@@ -725,7 +727,7 @@ class WebStandardStreamableHTTPServerTransport {
+@@ -737,7 +739,7 @@ class WebStandardStreamableHTTPServerTransport {
       * Validates session ID for non-initialization requests.
       * Returns Response error if invalid, undefined otherwise
       */
@@ -37,7 +37,7 @@ index fc1e159278cbaac333817cb7370c6df12cd20ac9..b8df1602fd0af3a95dd32a9b96cfac1a
          if (this.sessionIdGenerator === undefined) {
              // If the sessionIdGenerator ID is not set, the session management is disabled
              // and we don't need to validate the session ID
-@@ -734,18 +736,18 @@ class WebStandardStreamableHTTPServerTransport {
+@@ -746,18 +748,18 @@ class WebStandardStreamableHTTPServerTransport {
          if (!this._initialized) {
              // If the server has not been initialized yet, reject all requests
              this.onerror?.(new Error('Bad Request: Server not initialized'));
@@ -59,7 +59,7 @@ index fc1e159278cbaac333817cb7370c6df12cd20ac9..b8df1602fd0af3a95dd32a9b96cfac1a
          }
          return undefined;
      }
-@@ -762,12 +764,12 @@ class WebStandardStreamableHTTPServerTransport {
+@@ -774,12 +776,12 @@ class WebStandardStreamableHTTPServerTransport {
       * For HTTP requests without the MCP-Protocol-Version header:
       * - Accept and default to the version negotiated at initialization
       */
@@ -75,10 +75,10 @@ index fc1e159278cbaac333817cb7370c6df12cd20ac9..b8df1602fd0af3a95dd32a9b96cfac1a
          return undefined;
      }
 diff --git a/dist/esm/server/webStandardStreamableHttp.js b/dist/esm/server/webStandardStreamableHttp.js
-index 469abcff61f56c535f7e0c1da8fd637958e39f96..facc8daba9a7176dbb0e44a14b11fe3c0518acf8 100644
+index dbc18fd5389dd4f69532b664597633b44f449683..c545a8420233dc377d198b0e0b8802ccb4e5b0a3 100644
 --- a/dist/esm/server/webStandardStreamableHttp.js
 +++ b/dist/esm/server/webStandardStreamableHttp.js
-@@ -123,7 +123,7 @@ export class WebStandardStreamableHTTPServerTransport {
+@@ -125,7 +125,7 @@ export class WebStandardStreamableHTTPServerTransport {
          return new Response(JSON.stringify({
              jsonrpc: '2.0',
              error,
@@ -87,7 +87,7 @@ index 469abcff61f56c535f7e0c1da8fd637958e39f96..facc8daba9a7176dbb0e44a14b11fe3c
          }), {
              status,
              headers: {
-@@ -539,12 +539,14 @@ export class WebStandardStreamableHTTPServerTransport {
+@@ -551,12 +551,14 @@ export class WebStandardStreamableHTTPServerTransport {
                  // If an Mcp-Session-Id is returned by the server during initialization,
                  // clients using the Streamable HTTP transport MUST include it
                  // in the Mcp-Session-Id header on all of their subsequent HTTP requests.
@@ -104,7 +104,7 @@ index 469abcff61f56c535f7e0c1da8fd637958e39f96..facc8daba9a7176dbb0e44a14b11fe3c
                  if (protocolError) {
                      return protocolError;
                  }
-@@ -722,7 +724,7 @@ export class WebStandardStreamableHTTPServerTransport {
+@@ -734,7 +736,7 @@ export class WebStandardStreamableHTTPServerTransport {
       * Validates session ID for non-initialization requests.
       * Returns Response error if invalid, undefined otherwise
       */
@@ -113,7 +113,7 @@ index 469abcff61f56c535f7e0c1da8fd637958e39f96..facc8daba9a7176dbb0e44a14b11fe3c
          if (this.sessionIdGenerator === undefined) {
              // If the sessionIdGenerator ID is not set, the session management is disabled
              // and we don't need to validate the session ID
-@@ -731,18 +733,18 @@ export class WebStandardStreamableHTTPServerTransport {
+@@ -743,18 +745,18 @@ export class WebStandardStreamableHTTPServerTransport {
          if (!this._initialized) {
              // If the server has not been initialized yet, reject all requests
              this.onerror?.(new Error('Bad Request: Server not initialized'));
@@ -135,7 +135,7 @@ index 469abcff61f56c535f7e0c1da8fd637958e39f96..facc8daba9a7176dbb0e44a14b11fe3c
          }
          return undefined;
      }
-@@ -759,12 +761,12 @@ export class WebStandardStreamableHTTPServerTransport {
+@@ -771,12 +773,12 @@ export class WebStandardStreamableHTTPServerTransport {
       * For HTTP requests without the MCP-Protocol-Version header:
       * - Accept and default to the version negotiated at initialization
       */

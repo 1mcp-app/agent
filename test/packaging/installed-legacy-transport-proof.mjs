@@ -13,7 +13,7 @@ const sdkRoot = path.resolve(
   path.dirname(require.resolve('@modelcontextprotocol/sdk/server/streamableHttp.js')),
   '../../..',
 );
-assert.equal(JSON.parse(await readFile(path.join(sdkRoot, 'package.json'), 'utf8')).version, '1.30.0');
+assert.equal(JSON.parse(await readFile(path.join(sdkRoot, 'package.json'), 'utf8')).version, '1.32.2');
 const { WebStandardStreamableHTTPServerTransport: RawTransport } = await import(
   pathToFileURL(path.join(sdkRoot, 'dist/esm/server/webStandardStreamableHttp.js'))
 );
@@ -33,7 +33,7 @@ assert.equal((await rawResponse.json()).id, null);
 await raw.close();
 const island = path.join(packageRoot, 'build/sdk/legacy/server/retained-sdk');
 const provenance = JSON.parse(await readFile(path.join(island, 'provenance.json'), 'utf8'));
-assert.equal(provenance.version, '1.30.0');
+assert.equal(provenance.version, '1.32.2');
 for (const [file, hashes] of Object.entries(provenance.files)) {
   assert.equal(
     createHash('sha256')
@@ -99,7 +99,7 @@ assert.equal(
 );
 console.log(
   JSON.stringify({
-    installedSdk: '1.30.0',
+    installedSdk: '1.32.2',
     rawSdkKnownId: null,
     retainedTransportKnownIds: [0, 7, 'string'],
     statefulAndStateless: true,

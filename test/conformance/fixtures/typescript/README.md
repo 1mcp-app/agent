@@ -14,7 +14,7 @@ pnpm check
 
 | SDK era | Packages                              | Transports                        | Protocol era                          |
 | ------- | ------------------------------------- | --------------------------------- | ------------------------------------- |
-| `v1`    | `@modelcontextprotocol/sdk@1.30.0`    | `stdio`, `streamable-http`, `sse` | legacy revisions through `2025-11-25` |
+| `v1`    | `@modelcontextprotocol/sdk@1.32.2`    | `stdio`, `streamable-http`, `sse` | legacy revisions through `2025-11-25` |
 | `v2`    | split client/server/node packages     | `stdio`, `streamable-http`        | legacy or `2026-07-28`                |
 | `v2`    | `@modelcontextprotocol/server-legacy` | `sse`                             | retained legacy only                  |
 

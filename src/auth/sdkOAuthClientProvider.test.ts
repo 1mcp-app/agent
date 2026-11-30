@@ -259,6 +259,12 @@ describe('SDKOAuthClientProvider authority persistence', () => {
       ).rejects.toThrow(/OAuth authority/);
     },
   );
+  it('rejects a legacy credential stamp with an unobserved issuer spelling', async () => {
+    const target = await bound({ legacy: true, allowRootIssuerSlash: true, clientId: 'configured' });
+    await expect(
+      target.saveClientInformation({ ...target.clientMetadata, client_id: 'configured', issuer: issuer + '/' }),
+    ).rejects.toThrow(/OAuth authority/);
+  });
   it('fails closed on incompatible configured issuer without falling through', async () => {
     await expect(bound({ issuer: issuer + '/' })).rejects.toThrow(/OAuth authority/);
   });

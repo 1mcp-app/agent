@@ -636,7 +636,8 @@ describe('runtime preparation controls', () => {
       executable: process.execPath,
       args: [
         '-e',
-        `const fs=require("fs"); fs.writeFileSync("running", "yes"); const timer=setInterval(() => { if (!fs.existsSync("release")) return; clearInterval(timer); fs.writeFileSync("action", ${JSON.stringify(value)}); fs.writeFileSync("ready", "yes"); }, 10);`,
+        'const fs=require("fs"); fs.writeFileSync("running", "yes"); const timer=setInterval(() => { if (!fs.existsSync("release")) return; clearInterval(timer); fs.writeFileSync("action", process.argv[1]); fs.writeFileSync("ready", "yes"); }, 10);',
+        value,
       ],
     });
     const file = path.join(f.directory, 'definition.json');

@@ -3,7 +3,7 @@
 * text=auto
 
 # Retained SDK sealed inputs must keep identical LF bytes on every platform.
-patches/@modelcontextprotocol__sdk@1.30.0.patch text eol=lf
+patches/@modelcontextprotocol__sdk@1.32.2.patch text eol=lf
 pnpm-lock.yaml text eol=lf
 pnpm-workspace.yaml text eol=lf
 
