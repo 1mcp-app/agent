@@ -53,7 +53,7 @@ export function registerPromptHandlers(outboundConns: LegacyOutboundConnections,
       const result = await withCatalogBackendRetry(
         async () => {
           bindOwnedCatalogConnections(outboundConns, inboundConn, 'prompts');
-          return (await acquire(request.params?.cursor)).list('prompts', {
+          return (await acquire(request.params?.cursor, extra?.signal)).list('prompts', {
             cursor: request.params?.cursor,
             enablePagination: inboundConn.enablePagination ?? false,
             responseBudget: { limits: RESPONSE_JSON_VALUE_LIMITS },

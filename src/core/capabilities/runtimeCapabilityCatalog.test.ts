@@ -29,6 +29,7 @@ import {
   pruneRuntimeResourceRoutes,
   RUNTIME_CATALOG_SCOPE_TTL_MS,
   RuntimeCatalogBackendChangedError,
+  RuntimeCatalogScopeEvictedError,
 } from './runtimeCapabilityCatalog.js';
 
 vi.mock('@src/productTelemetry/index.js', () => ({ observeProductRuntimeConfiguration: vi.fn() }));
@@ -757,7 +758,7 @@ describe('runtime capability catalog', () => {
     evictRuntimeCapabilityCatalogSession(connections, 'closed');
     const reopened = await acquireRuntimeCapabilityCatalog(connections, visibility);
     finish({ tools: [tool('obsolete')] });
-    await expect(pending).rejects.toThrow();
+    await expect(pending).rejects.toBeInstanceOf(RuntimeCatalogScopeEvictedError);
     expect(first.isCurrent()).toBe(false);
     expect(extra.isCurrent()).toBe(false);
     expect(other.isCurrent()).toBe(true);

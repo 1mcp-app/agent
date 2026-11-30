@@ -61,7 +61,7 @@ export function registerResourceHandlers(
       const result = await withCatalogBackendRetry(
         async () => {
           bindOwnedCatalogConnections(outboundConns, inboundConn, 'resources');
-          const snapshot = await acquire(request.params?.cursor);
+          const snapshot = await acquire(request.params?.cursor, 'resources', extra?.signal);
           return snapshot.list('resources', {
             cursor: request.params?.cursor,
             enablePagination: inboundConn.enablePagination ?? false,
@@ -87,7 +87,7 @@ export function registerResourceHandlers(
       const result = await withCatalogBackendRetry(
         async () => {
           bindOwnedCatalogConnections(outboundConns, inboundConn, 'resources');
-          const snapshot = await acquire(request.params?.cursor, 'resourceTemplates');
+          const snapshot = await acquire(request.params?.cursor, 'resourceTemplates', extra?.signal);
           return snapshot.list('resourceTemplates', {
             cursor: request.params?.cursor,
             enablePagination: inboundConn.enablePagination ?? false,
