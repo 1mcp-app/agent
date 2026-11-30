@@ -64,6 +64,38 @@ describe('withCatalogBackendRetry', () => {
     expect(request).toHaveBeenCalledTimes(1);
   });
 
+  it('does not reacquire when an evicted scope also saw a backend replacement', async () => {
+    const connections: OutboundConnections = new Map();
+    let finish!: (value: JsonValue) => void;
+    const request = vi
+      .fn<(request: LegacySdkRequest) => Promise<JsonValue>>()
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finish = resolve;
+          }),
+      )
+      .mockResolvedValue({ tools: [] });
+    connections.set(
+      'server:instance',
+      createMockOutboundConnection({ name: 'server', capabilities: { tools: {} }, adapter: { request } }),
+    );
+    const visibility = createCapabilityVisibility([['server:instance', 'server']], 'closed');
+    const work = async () => {
+      const snapshot = await acquireRuntimeCapabilityCatalog(connections, visibility);
+      return snapshot.list('tools', { enablePagination: false });
+    };
+
+    const pending = withCatalogBackendRetry(work);
+    await vi.waitFor(() => expect(request).toHaveBeenCalledTimes(1));
+    evictRuntimeCapabilityCatalogSession(connections, 'closed');
+    connections.set('server:instance', createMockOutboundConnection({ name: 'server', capabilities: { tools: {} } }));
+    finish({ tools: [] });
+
+    await expect(pending).rejects.toBeInstanceOf(RuntimeCatalogScopeEvictedError);
+    expect(request).toHaveBeenCalledTimes(1);
+  });
+
   it('does not retry a cursored page', async () => {
     const error = new RuntimeCatalogBackendChangedError();
     const work = vi.fn<() => Promise<string>>().mockRejectedValue(error);

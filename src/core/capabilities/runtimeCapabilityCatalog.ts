@@ -494,8 +494,11 @@ async function collectRuntimeCapabilityCatalog(
 
   const disconnected = new Set<string>();
   for (const [key, connection] of captured) {
-    if (connections.get(key) !== connection || connection.adapter !== capturedAdapters.get(key))
+    if (connections.get(key) !== connection || connection.adapter !== capturedAdapters.get(key)) {
+      // Eviction wins the race: a torn-down session must not be revived by the caller's retry.
+      if (!isScopeCurrent()) throw new RuntimeCatalogScopeEvictedError();
       throw new RuntimeCatalogBackendChangedError();
+    }
     if (!isBackendDiscoverable(connection)) {
       disconnected.add(key);
       captured.delete(key);
