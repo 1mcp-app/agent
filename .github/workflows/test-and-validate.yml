@@ -41,8 +41,11 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: read
+    outputs:
+      checked_out_sha: ${{ steps.checkout.outputs.commit }}
     steps:
       - uses: actions/checkout@v7
+        id: checkout
         with:
           ref: ${{ inputs.checkout_ref || github.ref }}
           persist-credentials: false
@@ -383,21 +386,21 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.checkout_ref }}
+          # Evaluate the gates with the dispatch revision's policy.
+          ref: ${{ github.sha }}
+          sparse-checkout: scripts/release-checks.cjs
+          sparse-checkout-cone-mode: false
           persist-credentials: false
-      - uses: ./.github/actions/setup-node-pnpm
-        with:
-          cache-deps: 'false'
       - name: Require every applicable check for the candidate
         env:
           CHECK_RESULTS: ${{ toJSON(needs) }}
           RELEASE_SHA: ${{ inputs.checkout_ref }}
+          CHECKED_OUT_SHA: ${{ needs.static.outputs.checked_out_sha }}
         run: |
           node - <<'NODE'
           const fs = require('node:fs');
           const { createReleaseChecks } = require('./scripts/release-checks.cjs');
-          const checkedOutSha = require('node:child_process').execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
-          const gates = createReleaseChecks(process.env.RELEASE_SHA, JSON.parse(process.env.CHECK_RESULTS), checkedOutSha);
+          const gates = createReleaseChecks(process.env.RELEASE_SHA, JSON.parse(process.env.CHECK_RESULTS), process.env.CHECKED_OUT_SHA);
           fs.writeFileSync('release-gates.json', JSON.stringify(gates) + '\n');
           NODE
       - uses: actions/upload-artifact@v7

@@ -31,6 +31,10 @@ import {
   OpenIdProviderDiscoveryMetadataSchema,
 } from '@src/sdk/legacy/shared/auth.js';
 
+// The SDK adds issuer after validating a response. Only wire fields identify its response ticket.
+const tokenResponseSchema = OAuthTokensSchema.omit({ issuer: true });
+const registrationResponseSchema = OAuthClientInformationFullSchema.omit({ issuer: true });
+
 export interface OAuthClientConfig {
   clientId?: string;
   clientSecret?: string;
@@ -195,10 +199,10 @@ export class SDKOAuthClientProvider implements OAuthClientProvider {
           const tokens = { ...value };
           if (tokens.refresh_token === undefined)
             tokens.refresh_token = new URLSearchParams(String(init.body ?? '')).get('refresh_token') ?? undefined;
-          const key = this.responseDigest(OAuthTokensSchema.parse(tokens));
+          const key = this.responseDigest(tokenResponseSchema.parse(tokens));
           this.recordResponse(this.responseMap('token'), key, ticket);
         } else if (ticket.kind === 'registration') {
-          const key = this.responseDigest(OAuthClientInformationFullSchema.parse({ ...this.clientMetadata, ...value }));
+          const key = this.responseDigest(registrationResponseSchema.parse({ ...this.clientMetadata, ...value }));
           this.recordResponse(this.responseMap('registration'), key, ticket);
         }
       },
@@ -411,10 +415,9 @@ export class SDKOAuthClientProvider implements OAuthClientProvider {
     this.assertOperation();
     this.checkIssuer(ctx);
     const record = this.requireCurrent();
-    const stamped = clientInfo as OAuthClientInformationFull & { issuer?: string };
-    if (stamped.issuer && stamped.issuer !== record.authority.issuer) throw oauthAuthorityError();
+    this.checkCredentialIssuer(clientInfo.issuer, record.authority.issuer);
     if (this.config.clientId) return;
-    const parsed = OAuthClientInformationFullSchema.parse({ ...this.clientMetadata, ...clientInfo });
+    const parsed = registrationResponseSchema.parse({ ...this.clientMetadata, ...clientInfo });
     const key = this.responseDigest(parsed);
     const ticket = this.responseMap('registration').get(key);
     this.responseMap('registration').delete(key);
@@ -461,9 +464,8 @@ export class SDKOAuthClientProvider implements OAuthClientProvider {
     this.assertOperation();
     this.checkIssuer(ctx);
     const record = this.requireCurrent();
-    const stamped = tokens as OAuthTokens & { issuer?: string };
-    if (stamped.issuer && stamped.issuer !== record.authority.issuer) throw oauthAuthorityError();
-    const parsed = OAuthTokensSchema.parse(tokens);
+    this.checkCredentialIssuer(tokens.issuer, record.authority.issuer);
+    const parsed = tokenResponseSchema.parse(tokens);
     if (this.config.scopes && parsed.scope?.split(' ').some((scope) => !this.config.scopes!.includes(scope)))
       throw oauthAuthorityError();
     const responseKey = this.responseDigest(parsed);
@@ -802,6 +804,16 @@ export class SDKOAuthClientProvider implements OAuthClientProvider {
     const bare = left.endsWith('/') ? right : left;
     const slashed = left.endsWith('/') ? left : right;
     return isBareHttpsAuthority(bare) && slashed === bare + '/';
+  }
+
+  private checkCredentialIssuer(stamp: string | undefined, issuer: string): void {
+    if (stamp === undefined || stamp === issuer) return;
+    // Legacy auth stamps the selected discovery URL, even when the published issuer uses
+    // the other root-slash spelling. Only that operation's validated discovery may match.
+    if (this.config.legacy && stamp === this.operations.getStore()?.discoveryIssuer) {
+      if (this.discoveryIssuersMatch(stamp, issuer)) return;
+    }
+    throw oauthAuthorityError();
   }
 
   private checkIssuer(ctx?: { issuer: string }): void {

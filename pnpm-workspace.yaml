@@ -6,5 +6,10 @@ allowBuilds:
 overrides:
   # Parser stream 8.1.0 uses tokenizer.flushCharacters, introduced in parse5 8.1.0.
   'parse5-parser-stream@8.1.0>parse5': 8.1.0
+  'minimatch@>=7 <11.0.1': 11.0.9
+  'mermaid>katex': 0.18.2
+  'vitepress>vite': 6.4.6
+  'vue@>=3 <3.5.46': 3.5.46
+  'vitepress>@vue/shared': 3.5.46
 patchedDependencies:
-  '@modelcontextprotocol/sdk@1.30.0': patches/@modelcontextprotocol__sdk@1.30.0.patch
+  '@modelcontextprotocol/sdk@1.32.2': patches/@modelcontextprotocol__sdk@1.32.2.patch

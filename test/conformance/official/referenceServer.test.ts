@@ -13,6 +13,19 @@ import { describe, expect, it, vi } from 'vitest';
 import { startOfficialReferenceServer } from './referenceServer.js';
 
 describe('official reference fixture', () => {
+  it('omits cross-origin access headers on browser preflight responses', async () => {
+    const server = await startOfficialReferenceServer(process.cwd(), tmpdir());
+    try {
+      const response = await fetch(server.endpoint, {
+        method: 'OPTIONS',
+        headers: { Origin: 'https://client.example', 'Access-Control-Request-Method': 'POST' },
+      });
+      expect(response.headers.get('access-control-allow-origin')).toBeNull();
+    } finally {
+      await server.close();
+    }
+  });
+
   it('advertises a callable string header and applies public SDK decoding and validation before echoing', async () => {
     const server = await startOfficialReferenceServer(process.cwd(), tmpdir());
     const rpc = async (method: string, params: Record<string, unknown>, headers: Record<string, string> = {}) => {

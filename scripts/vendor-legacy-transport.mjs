@@ -8,11 +8,11 @@ import { parse } from 'yaml';
 
 import { parsePnpmDependencyLockfile } from './pnpm-lockfile.mjs';
 
-const SDK_VERSION = '1.30.0';
-const PATCH_HASH = '75c775371ba4b626db950c68d95331c6e8c9a3949d551aba01d9d1332cb82937';
+const SDK_VERSION = '1.32.2';
+const PATCH_HASH = '0b5c055771b26a57e81429ea2181f294d248e2ba0d251515ffa5c09967c8c2b9';
 const SOURCES = {
   'streamableHttp.js': 'e811d93af3f5e62497cf208ce162761c64cfd1c79fc4a0d8c77be59e0a77360b',
-  'webStandardStreamableHttp.js': 'c4e3e9fab26e2a7dad55b4bba9598d7bb444f5f19fdef38b1a4982278e37174c',
+  'webStandardStreamableHttp.js': '0731b1111316bdeeef18d06fad99bf7ae581bfcbc8935ac2e97a2936d8660175',
 };
 const IMPORTS = {
   'streamableHttp.js': {
@@ -21,6 +21,7 @@ const IMPORTS = {
   },
   'webStandardStreamableHttp.js': {
     '../shared/mediaType.js': '@modelcontextprotocol/sdk/shared/mediaType.js',
+    './requestBody.js': '@modelcontextprotocol/sdk/server/requestBody.js',
     './sseKeepAlive.js': '@modelcontextprotocol/sdk/server/sseKeepAlive.js',
     '../types.js': '@modelcontextprotocol/sdk/types.js',
   },

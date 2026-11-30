@@ -25,7 +25,6 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { McpServer as ModernMcpServer, createMcpHandler, fromJsonSchema } from "@modelcontextprotocol/server";
 import { toNodeHandler } from "@modelcontextprotocol/node";
-import cors from "cors";
 import { randomUUID, createHmac } from "crypto";
 const resourceSubscriptions = /* @__PURE__ */ new Set();
 let watchedResourceContent = "Watched resource content";
@@ -933,14 +932,6 @@ function notifyListenStreams(type, notificationMethod) {
     );
   }
 }
-app.use(
-  cors({
-    origin: "*",
-    // Allow all origins
-    exposedHeaders: ["Mcp-Session-Id"],
-    allowedHeaders: ["Content-Type", "mcp-session-id", "last-event-id"]
-  })
-);
 const LEGACY_SESSION_PROTOCOL_VERSIONS = [
   "2024-11-05",
   "2025-03-26",

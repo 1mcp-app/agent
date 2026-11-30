@@ -23,7 +23,7 @@ async function fixture(t) {
   const island = path.join(root, 'build/sdk/legacy/server/retained-sdk');
   await mkdir(island, { recursive: true });
   await writeFile(path.join(island, 'LICENSE'), license);
-  const provenance = `${JSON.stringify({ package: '@modelcontextprotocol/sdk', version: '1.30.0', licenseSha256, files: {} }, null, 2)}\n`;
+  const provenance = `${JSON.stringify({ package: '@modelcontextprotocol/sdk', version: '1.32.2', licenseSha256, files: {} }, null, 2)}\n`;
   await writeFile(path.join(island, 'provenance.json'), provenance);
   return { root, island, provenance };
 }

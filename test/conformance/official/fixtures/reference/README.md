@@ -79,8 +79,8 @@ discovers both hooks, observes exactly one upstream mutation dispatch per call,
 and matches the upstream catalog notification to the event delivered on the
 inbound subscription for each catalog kind.
 
-It also binds the fixture listener explicitly to `127.0.0.1` so local controls
-do not expose their synthetic server on other interfaces.
+The fixture binds its listener to `127.0.0.1`. The controls use native HTTP
+clients, so the fixture omits CORS headers granting browser origins access.
 It does not activate tasks. The owned custom-header tool supplies the callable
 fixture needed by the pinned server custom-header validation scenario; the pinned
 scenario selection and requirement classifications remain unchanged.

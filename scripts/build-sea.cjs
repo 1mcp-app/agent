@@ -16,14 +16,14 @@ function retainLegacySdkNotice(bundledCode, rootDir = process.cwd()) {
   if (licenseHash !== expectedLicenseHash || provenance.licenseSha256 !== expectedLicenseHash) {
     throw new Error('Retained legacy SDK license changed');
   }
-  if (provenance.package !== '@modelcontextprotocol/sdk' || provenance.version !== '1.30.0') {
+  if (provenance.package !== '@modelcontextprotocol/sdk' || provenance.version !== '1.32.2') {
     throw new Error('Retained legacy SDK provenance changed');
   }
   if (license.includes('*/') || provenanceSource.includes('*/')) {
     throw new Error('Retained legacy SDK notice cannot contain a comment terminator');
   }
   // Insert after esbuild has removed legal comments. SEA retains these exact source bytes.
-  const notice = `/*\nRetained @modelcontextprotocol/sdk@1.30.0 transport license:\n${license}\nRetained transport source provenance:\n${provenanceSource}*/\n`;
+  const notice = `/*\nRetained @modelcontextprotocol/sdk@1.32.2 transport license:\n${license}\nRetained transport source provenance:\n${provenanceSource}*/\n`;
   if (!bundledCode.startsWith('#!')) return notice + bundledCode;
   const shebangEnd = bundledCode.indexOf('\n');
   if (shebangEnd === -1) throw new Error('SEA bundle shebang has no newline');
