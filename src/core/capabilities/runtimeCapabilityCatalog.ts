@@ -62,6 +62,14 @@ export class RuntimeCatalogBackendChangedError extends Error {
   }
 }
 
+/** The owning session's catalog scope was torn down while it was still being enumerated. */
+export class RuntimeCatalogScopeEvictedError extends Error {
+  constructor() {
+    super('Capability catalog scope was evicted; the request session is closed');
+    this.name = 'RuntimeCatalogScopeEvictedError';
+  }
+}
+
 const METHODS: Record<CapabilityKind, string> = {
   tools: 'tools/list',
   prompts: 'prompts/list',
@@ -369,18 +377,19 @@ async function collectRuntimeCapabilityCatalog(
     }
   };
   const filterSelection = structuredClone(visibility?.filterSelection);
-  const isCurrent = () =>
-    state.scopes.get(scope) === scopedState &&
+  const isScopeCurrent = () => state.scopes.get(scope) === scopedState;
+  const isBackendCurrent = () =>
     Array.from(captured).every(
       ([key, connection]) =>
         connections.get(key) === connection &&
         connection.adapter === capturedAdapters.get(key) &&
         connection.status === ClientStatus.Connected,
     );
+  const isCurrent = () => isScopeCurrent() && isBackendCurrent();
   const assertCurrent = () => {
-    if (!isCurrent()) {
-      throw new RuntimeCatalogBackendChangedError();
-    }
+    // A torn-down session must stay torn down; only backend replacement is retryable.
+    if (!isScopeCurrent()) throw new RuntimeCatalogScopeEvictedError();
+    if (!isBackendCurrent()) throw new RuntimeCatalogBackendChangedError();
   };
   const sources: CapabilitySource[] = [];
   const sourcePages: SourcePages[] = [];
@@ -490,8 +499,11 @@ async function collectRuntimeCapabilityCatalog(
 
   const disconnected = new Set<string>();
   for (const [key, connection] of captured) {
-    if (connections.get(key) !== connection || connection.adapter !== capturedAdapters.get(key))
+    if (connections.get(key) !== connection || connection.adapter !== capturedAdapters.get(key)) {
+      // Eviction wins the race: a torn-down session must not be revived by the caller's retry.
+      if (!isScopeCurrent()) throw new RuntimeCatalogScopeEvictedError();
       throw new RuntimeCatalogBackendChangedError();
+    }
     if (connection.status !== ClientStatus.Connected) {
       disconnected.add(key);
       captured.delete(key);
