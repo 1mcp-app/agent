@@ -12,6 +12,7 @@ import { getLegacyInboundServer } from '@src/sdk/legacy/server/runtime/legacyInb
 import { CompleteRequestSchema, GetPromptRequestSchema, ListPromptsRequestSchema } from '@src/sdk/legacy/types.js';
 import { withErrorHandling } from '@src/utils/core/errorHandling.js';
 
+import { withCatalogBackendRetry } from './catalogRequestRetry.js';
 import { withPrivateInteractionConnection } from './privateInteractionConnection.js';
 import { withInboundProjectAdmission } from './projectAdmission.js';
 import { withProviderRequestProgress } from './requestProviderProgress.js';
@@ -20,11 +21,12 @@ import { bindOwnedCatalogConnections, bindOwnedNotificationAuthorization } from 
 export function registerPromptHandlers(outboundConns: LegacyOutboundConnections, inboundConn: InboundConnection): void {
   const handle = <T, Args extends readonly unknown[]>(work: (...args: Args) => Promise<T>, message: string) =>
     withErrorHandling(withInboundProjectAdmission(inboundConn, work), message);
-  const acquire = (cursor?: string) =>
+  const acquire = (cursor?: string, signal?: AbortSignal) =>
     acquireRuntimeCapabilityCatalog(
       outboundConns,
       resolveCapabilityVisibility(outboundConns, inboundConn, getRequestSession(inboundConn), 'prompts'),
       {
+        signal,
         continuation: cursor
           ? { kind: 'prompts', cursor, enablePagination: inboundConn.enablePagination ?? false }
           : undefined,
@@ -34,18 +36,21 @@ export function registerPromptHandlers(outboundConns: LegacyOutboundConnections,
   server.setRequestHandler(
     ListPromptsRequestSchema,
     handle(async (request, extra) => {
-      bindOwnedCatalogConnections(outboundConns, inboundConn, 'prompts');
       if (extra?.authInfo)
         bindOwnedNotificationAuthorization(outboundConns, inboundConn, () =>
           revalidateLegacyRequestAuthInfo(extra.authInfo),
         );
-      const result = await (
-        await acquire(request.params?.cursor)
-      ).list('prompts', {
-        cursor: request.params?.cursor,
-        enablePagination: inboundConn.enablePagination ?? false,
-        responseBudget: { limits: RESPONSE_JSON_VALUE_LIMITS },
-      });
+      const result = await withCatalogBackendRetry(
+        async () => {
+          bindOwnedCatalogConnections(outboundConns, inboundConn, 'prompts');
+          return (await acquire(request.params?.cursor, extra?.signal)).list('prompts', {
+            cursor: request.params?.cursor,
+            enablePagination: inboundConn.enablePagination ?? false,
+            responseBudget: { limits: RESPONSE_JSON_VALUE_LIMITS },
+          });
+        },
+        { cursor: request.params?.cursor, signal: extra?.signal },
+      );
       return {
         prompts: result.items,
         ...(result.nextCursor === undefined ? {} : { nextCursor: result.nextCursor }),
