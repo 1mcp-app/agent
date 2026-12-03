@@ -21,6 +21,7 @@ export interface AuthProviderTransport extends Transport {
   timeout?: number;
   tags?: string[];
   oauthProvider?: SDKOAuthClientProvider;
+  startAuthorization?: () => Promise<void>;
   stdioSupervision?: {
     readonly policy: {
       readonly restartOnExit: true;
