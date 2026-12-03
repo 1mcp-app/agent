@@ -22,6 +22,7 @@ export interface AuthProviderTransport extends Transport {
   timeout?: number;
   tags?: string[];
   oauthProvider?: SDKOAuthClientProvider;
+  startAuthorization?: () => Promise<void>;
   backendSleepTracker?: BackendSleep;
   backendSleep?: {
     readonly idleTimeoutMs?: number;

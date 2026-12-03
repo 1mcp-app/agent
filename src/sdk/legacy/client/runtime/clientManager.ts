@@ -87,6 +87,7 @@ export class ClientManager extends EventEmitter {
   private static instance: ClientManager;
   private outboundConns: LegacyOutboundConnections = new Map();
   private transports: Record<string, AuthProviderTransport> = createTransportRegistry();
+  private readonly oauthInitiations = new Map<string, Promise<void>>();
   private connectionSemaphore: Map<string, Promise<void>> = new Map();
   private bulkConnectionOperations = new Set<Promise<unknown>>();
   // Backends currently running a session-loss recovery (see recoverFromSessionLoss).
@@ -334,7 +335,7 @@ export class ClientManager extends EventEmitter {
         // longer on record for `name` (createSingleClient always replaces it,
         // even with an error-status placeholder) — close it so its underlying
         // connection and any pending SSE reconnection timers don't linger.
-        void this.disposeConnectedClient({ client: erroredClient, transport: staleTransport });
+        void this.disposeConnectedClient(name, { client: erroredClient, transport: staleTransport });
       });
   }
 
@@ -449,7 +450,7 @@ export class ClientManager extends EventEmitter {
         (t) => this.clientFactory.createClient(t),
       );
       if (this.isShuttingDown) {
-        await this.disposeConnectedClient(connected);
+        await this.disposeConnectedClient(name, connected);
         return;
       }
       if (preserveExisting) await previousSleep?.retire();
@@ -595,7 +596,7 @@ export class ClientManager extends EventEmitter {
         (t) => this.clientFactory.createClient(t),
       );
       if (this.isShuttingDown || this.transports[name] !== attemptTransport) {
-        await this.disposeConnectedClient(connected);
+        await this.disposeConnectedClient(name, connected);
         throw new Error(
           this.isShuttingDown ? 'ClientManager is shutting down' : `Client ${name} was removed or replaced`,
         );
@@ -606,7 +607,10 @@ export class ClientManager extends EventEmitter {
     } catch (error) {
       if (this.isShuttingDown || this.transports[name] !== attemptTransport) {
         if (error instanceof OAuthRequiredError) {
-          await this.disposeConnectedClient({ client: error.client, transport: error.transport ?? attemptTransport });
+          await this.disposeConnectedClient(name, {
+            client: error.client,
+            transport: error.transport ?? attemptTransport,
+          });
         }
         throw sanitizeRuntimeScopeError(error);
       }
@@ -809,10 +813,15 @@ export class ClientManager extends EventEmitter {
         error: _error,
       }));
     }
-    const provider = getLegacyTransport(superseded).oauthProvider;
+    await this.shutdownUnusedOAuthProvider(name, getLegacyTransport(superseded));
+  }
+
+  private async shutdownUnusedOAuthProvider(name: string, transport: AuthProviderTransport): Promise<void> {
+    const provider = transport.oauthProvider;
+    if (!provider) return;
     const current = this.outboundConns.get(name);
     if (current && getLegacyTransport(current).oauthProvider === provider) return;
-    await provider?.shutdown?.();
+    await provider.shutdown?.();
   }
 
   private handleSingleClientError(name: string, transport: AuthProviderTransport, error: unknown): void {
@@ -960,6 +969,26 @@ export class ClientManager extends EventEmitter {
   public async initiateOAuth(serverName: string, options?: { restart?: boolean }): Promise<void> {
     this.assertActive();
     const connection = this.getClient(serverName);
+    const initiate = () => this.initiateConnectionOAuth(serverName, connection, options);
+    const previous = this.oauthInitiations.get(serverName);
+    const current = previous ? previous.then(initiate, initiate) : initiate();
+    this.oauthInitiations.set(serverName, current);
+    try {
+      await current;
+    } finally {
+      if (this.oauthInitiations.get(serverName) === current) this.oauthInitiations.delete(serverName);
+    }
+  }
+
+  private async initiateConnectionOAuth(
+    serverName: string,
+    connection: LegacyOutboundConnection,
+    options?: { restart?: boolean },
+  ): Promise<void> {
+    this.assertActive();
+    if (this.outboundConns.get(serverName) !== connection) {
+      throw new Error(`Client ${serverName} was removed or replaced during OAuth initiation`);
+    }
     const pendingAuthorization = getLegacyTransport(connection).oauthProvider?.getPendingAuthorizationUrl?.();
     // A challenge may already have created a scope step-up attempt. Preserve its
     // state, verifier and scope union; completing it must never replay the Tool.
@@ -980,16 +1009,19 @@ export class ClientManager extends EventEmitter {
     let authorizationUrl: string | undefined;
     try {
       await client.connect(transport as never);
+      // Some upstreams allow anonymous initialization and only challenge individual tools.
+      await transport.startAuthorization?.();
+      authorizationUrl = transport.oauthProvider?.getPendingAuthorizationUrl();
     } catch (error) {
       authorizationUrl = this.oauthFlowHandler.extractAuthorizationUrl(transport, serverName);
       if (!authorizationUrl) {
-        await this.disposeConnectedClient({ client, transport });
+        await this.disposeConnectedClient(serverName, { client, transport });
         throw error;
       }
     }
 
     if (this.isShuttingDown || this.outboundConns.get(serverName) !== connection) {
-      await this.disposeConnectedClient({ client, transport });
+      await this.disposeConnectedClient(serverName, { client, transport });
       throw new Error(`Client ${serverName} was removed or replaced during OAuth initiation`);
     }
 
@@ -1115,6 +1147,7 @@ export class ClientManager extends EventEmitter {
     // to observe the shutdown gate and dispose their just-connected clients
     // before clearing the shared maps.
     await Promise.allSettled([
+      ...this.oauthInitiations.values(),
       ...Array.from(this.connectionSemaphore.values()),
       ...Array.from(this.bulkConnectionOperations),
       ...Array.from(this.backendSleepInitialization.values()),
@@ -1329,14 +1362,14 @@ export class ClientManager extends EventEmitter {
     }
   }
 
-  private async disposeConnectedClient(connected: ConnectedClient): Promise<void> {
+  private async disposeConnectedClient(name: string, connected: ConnectedClient): Promise<void> {
     connected.client.onclose = undefined;
     try {
       await connected.client.close();
     } catch {
       await connected.transport.close().catch(() => undefined);
     }
-    await connected.transport.oauthProvider?.shutdown?.();
+    await this.shutdownUnusedOAuthProvider(name, connected.transport);
   }
 }
 
