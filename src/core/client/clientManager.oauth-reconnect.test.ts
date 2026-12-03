@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 
 import * as constants from '@src/constants.js';
+import { createOAuthAuthorizationFlow } from '@src/auth/oauthAuthorizationFlow.js';
 import { getLegacyClient, getLegacyTransport } from '@src/sdk/legacy/client/runtime/legacyOutboundConnection.js';
 import { createTransports } from '@src/transport/transportFactory.js';
 
@@ -23,6 +24,14 @@ vi.mock('@src/auth/oauthEndpointFetch.js', async (importOriginal) => {
     ),
   };
 });
+
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
 
 describe('OAuth reconnect with real SDK clients', () => {
   let storageDirectory: string;
@@ -50,12 +59,14 @@ describe('OAuth reconnect with real SDK clients', () => {
     'handles OAuth $action for an anonymous upstream using $protocolVersion and $recreation recreation',
     async ({ protocolVersion, recreation, action }) => {
       let resource = 'https://example.com/mcp';
+      let beforeDiscovery: (() => Promise<void>) | undefined;
       const handshakes: { method: string; sessionId: string | null }[] = [];
       vi.stubGlobal(
         'fetch',
         vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
           const { pathname } = new URL(String(url));
           if (pathname.includes('oauth-protected-resource')) {
+            await beforeDiscovery?.();
             return Response.json({
               resource,
               authorization_servers: ['https://example.com'],
@@ -144,20 +155,60 @@ describe('OAuth reconnect with real SDK clients', () => {
           await expect(manager.initiateOAuth('upstream')).rejects.toThrow();
           resource = 'https://example.com/mcp';
         }
-        await manager.initiateOAuth('upstream');
+        const flow = createOAuthAuthorizationFlow({
+          clientRuntime: manager,
+          serverRuntime: { getClient: (name) => manager.getClient(name) },
+          storage: {
+            getAuthorizationRequest: vi.fn(),
+            getClient: vi.fn(),
+            processConsentApproval: vi.fn(),
+            processConsentDenial: vi.fn(),
+            createSessionWithId: vi.fn(),
+          },
+          getAvailableTags: vi.fn(),
+          getResourceUrl: vi.fn(),
+          getAuthConfig: vi.fn(),
+          createTokenId: vi.fn(),
+        });
+        const input = { serverName: 'upstream' };
+        const discovered = deferred();
+        const resume = deferred();
+        beforeDiscovery = async () => {
+          discovered.resolve();
+          await resume.promise;
+        };
+        const starting = flow.startBackendOAuth(input);
+        await discovered.promise;
+        const restarting = flow.restartBackendOAuth(input);
+        resume.resolve();
+        const started = await starting;
+        expect(started.status).toBe('redirect');
+        if (started.status !== 'redirect') throw new Error('Expected authorization redirect');
         const pending = manager.getClient('upstream');
         expect(pending.status).toBe('awaiting_oauth');
-        const redirect = new URL(pending.authorizationUrl!);
+        expect(pending.authorizationUrl).toBe(started.redirectUrl);
+        expect(getLegacyClient(pending)).not.toBe(originalClient);
+        expect(getLegacyTransport(pending).sessionId).not.toBe('previous-session');
+        const candidate = getLegacyClient(pending);
+        const closed = vi.spyOn(pending.adapter, 'close');
+        const handshake = { method: protocolVersion === 'legacy' ? 'initialize' : 'server/discover', sessionId: null };
+        expect(handshakes).toEqual(Array(recreation === 'fallback' ? 3 : 2).fill(handshake));
+        const redirect = new URL(started.redirectUrl);
         expect(redirect.origin + redirect.pathname).toBe('https://example.com/authorize');
         expect(redirect.searchParams.get('state')).toBeTruthy();
         expect(redirect.searchParams.get('code_challenge')).toBeTruthy();
-        await manager.initiateOAuth('upstream');
-        expect(pending.authorizationUrl).toBe(redirect.href);
-        await manager.initiateOAuth('upstream', { restart: true });
+        const restarted = await restarting;
+        expect(restarted).toEqual({ status: 'restarted', redirectUrl: pending.authorizationUrl });
         expect(pending.status).toBe('awaiting_oauth');
-        const restarted = new URL(pending.authorizationUrl!);
-        expect(restarted.searchParams.get('state')).toBeTruthy();
-        expect(restarted.searchParams.get('state')).not.toBe(redirect.searchParams.get('state'));
+        expect(getLegacyClient(pending)).not.toBe(candidate);
+        expect(closed).toHaveBeenCalledOnce();
+        const restartedState = new URL(pending.authorizationUrl!).searchParams.get('state');
+        expect(restartedState).toBeTruthy();
+        expect(restartedState).not.toBe(redirect.searchParams.get('state'));
+        await expect(flow.startBackendOAuth(input)).resolves.toEqual({
+          status: 'redirect',
+          redirectUrl: pending.authorizationUrl,
+        });
         return;
       }
 

@@ -87,6 +87,7 @@ export class ClientManager extends EventEmitter {
   private static instance: ClientManager;
   private outboundConns: LegacyOutboundConnections = new Map();
   private transports: Record<string, AuthProviderTransport> = createTransportRegistry();
+  private readonly oauthInitiations = new Map<string, Promise<void>>();
   private connectionSemaphore: Map<string, Promise<void>> = new Map();
   private bulkConnectionOperations = new Set<Promise<unknown>>();
   // Backends currently running a session-loss recovery (see recoverFromSessionLoss).
@@ -968,6 +969,26 @@ export class ClientManager extends EventEmitter {
   public async initiateOAuth(serverName: string, options?: { restart?: boolean }): Promise<void> {
     this.assertActive();
     const connection = this.getClient(serverName);
+    const initiate = () => this.initiateConnectionOAuth(serverName, connection, options);
+    const previous = this.oauthInitiations.get(serverName);
+    const current = previous ? previous.then(initiate, initiate) : initiate();
+    this.oauthInitiations.set(serverName, current);
+    try {
+      await current;
+    } finally {
+      if (this.oauthInitiations.get(serverName) === current) this.oauthInitiations.delete(serverName);
+    }
+  }
+
+  private async initiateConnectionOAuth(
+    serverName: string,
+    connection: LegacyOutboundConnection,
+    options?: { restart?: boolean },
+  ): Promise<void> {
+    this.assertActive();
+    if (this.outboundConns.get(serverName) !== connection) {
+      throw new Error(`Client ${serverName} was removed or replaced during OAuth initiation`);
+    }
     const pendingAuthorization = getLegacyTransport(connection).oauthProvider?.getPendingAuthorizationUrl?.();
     // A challenge may already have created a scope step-up attempt. Preserve its
     // state, verifier and scope union; completing it must never replay the Tool.
@@ -1126,6 +1147,7 @@ export class ClientManager extends EventEmitter {
     // to observe the shutdown gate and dispose their just-connected clients
     // before clearing the shared maps.
     await Promise.allSettled([
+      ...this.oauthInitiations.values(),
       ...Array.from(this.connectionSemaphore.values()),
       ...Array.from(this.bulkConnectionOperations),
       ...Array.from(this.backendSleepInitialization.values()),
