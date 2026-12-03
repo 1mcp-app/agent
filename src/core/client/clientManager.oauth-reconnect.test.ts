@@ -47,12 +47,29 @@ describe('OAuth reconnect with real SDK clients', () => {
       ),
     ),
   )(
-    'negotiates fresh capabilities for $protocolVersion via $recreation recreation on $action',
+    'handles OAuth $action for an anonymous upstream using $protocolVersion and $recreation recreation',
     async ({ protocolVersion, recreation, action }) => {
+      let resource = 'https://example.com/mcp';
       const handshakes: { method: string; sessionId: string | null }[] = [];
       vi.stubGlobal(
         'fetch',
-        vi.fn(async (_url: unknown, init?: RequestInit) => {
+        vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
+          const { pathname } = new URL(String(url));
+          if (pathname.includes('oauth-protected-resource')) {
+            return Response.json({
+              resource,
+              authorization_servers: ['https://example.com'],
+            });
+          }
+          if (pathname.includes('oauth-authorization-server')) {
+            return Response.json({
+              issuer: 'https://example.com',
+              authorization_endpoint: 'https://example.com/authorize',
+              token_endpoint: 'https://example.com/token',
+              response_types_supported: ['code'],
+              code_challenge_methods_supported: ['S256'],
+            });
+          }
           if (init?.method === 'GET') return new Response(null, { status: 405 });
           if (!init?.body) return new Response(null, { status: 202 });
           const request = JSON.parse(String(init.body));
@@ -86,7 +103,13 @@ describe('OAuth reconnect with real SDK clients', () => {
       );
 
       const transport = createTransports({
-        upstream: { type: 'http', url: 'https://example.com/mcp', protocolVersion, connectionTimeout: 1000 },
+        upstream: {
+          type: 'http',
+          url: 'https://example.com/mcp',
+          protocolVersion,
+          connectionTimeout: 1000,
+          oauth: { clientId: 'registered' },
+        },
       }).upstream;
       if (!transport.oauthProvider) throw new Error('Expected OAuth provider');
       transport.oauthProvider.withAuthorizationCallback = async function <T>(
@@ -98,7 +121,10 @@ describe('OAuth reconnect with real SDK clients', () => {
       if (recreation === 'fallback') delete transport.recreate;
       const manager = ClientManager.getOrCreateInstance();
       await manager.createSingleClient('upstream', transport);
-      const originalClient = getLegacyClient(manager.getClient('upstream'));
+      const initial = manager.getClient('upstream');
+      expect(initial.status).toBe('connected');
+      expect(initial.authorizationUrl).toBeUndefined();
+      const originalClient = getLegacyClient(initial);
       expect(originalClient.getServerCapabilities()).toEqual({ tools: { listChanged: false } });
       manager.getClient('upstream').authorizationUrl = 'https://example.com/expired-authorization';
       manager.getClient('upstream').oauthStartTime = '2020-01-01T00:00:00.000Z';
@@ -112,7 +138,28 @@ describe('OAuth reconnect with real SDK clients', () => {
       ).mockResolvedValue(undefined);
 
       if (action === 'complete') await manager.completeOAuthAndReconnect('upstream', 'authorization-code');
-      else await manager.initiateOAuth('upstream');
+      else {
+        if (recreation === 'fallback') {
+          resource = 'https://example.com/other';
+          await expect(manager.initiateOAuth('upstream')).rejects.toThrow();
+          resource = 'https://example.com/mcp';
+        }
+        await manager.initiateOAuth('upstream');
+        const pending = manager.getClient('upstream');
+        expect(pending.status).toBe('awaiting_oauth');
+        const redirect = new URL(pending.authorizationUrl!);
+        expect(redirect.origin + redirect.pathname).toBe('https://example.com/authorize');
+        expect(redirect.searchParams.get('state')).toBeTruthy();
+        expect(redirect.searchParams.get('code_challenge')).toBeTruthy();
+        await manager.initiateOAuth('upstream');
+        expect(pending.authorizationUrl).toBe(redirect.href);
+        await manager.initiateOAuth('upstream', { restart: true });
+        expect(pending.status).toBe('awaiting_oauth');
+        const restarted = new URL(pending.authorizationUrl!);
+        expect(restarted.searchParams.get('state')).toBeTruthy();
+        expect(restarted.searchParams.get('state')).not.toBe(redirect.searchParams.get('state'));
+        return;
+      }
 
       const reconnected = manager.getClient('upstream');
       expect(transport.sessionId).toBe('previous-session');

@@ -133,6 +133,9 @@ export function bindCoordinatedOAuthTransport(
         throw authorizationRequired(legacy);
       }
     },
+    startAuthorization: async () => {
+      await authorizeUpstream(provider, legacy, { serverUrl });
+    },
     finishAuth: async (code: string | URLSearchParams, iss?: string) => {
       const authorizationCode = typeof code === 'string' ? code : (code.get('code') ?? undefined);
       if (!authorizationCode) throw new Error('Missing authorization code');
