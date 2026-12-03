@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.40.4] - 2026-12-03
+
+### 🐛 Bug Fixes
+- Backport explicit upstream authorization to 0.40
+
+
 ## [0.40.3] - 2026-12-01
 
 ### 🐛 Bug Fixes
@@ -308,7 +314,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Clean up code formatting and import statements across multiple files by @xizhibei
 - Resolve server visibility per request by @xizhibei in [#409](https://github.com/1mcp-app/agent/pull/409)
 - Package Admin Console in Docker and binaries by @xizhibei in [#420](https://github.com/1mcp-app/agent/pull/420)
-- Replace system tar command with npm tar package in archive test by @Congee-wine in [#416](https://github.com/1mcp-app/agent/pull/416)
+- Replace system tar command with npm tar package in archive test by @winecongee in [#416](https://github.com/1mcp-app/agent/pull/416)
 
 ### 🚜 Refactor
 - Clean up imports and improve code formatting across test files by @xizhibei
@@ -330,7 +336,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * @iddictive made their first contribution in [#426](https://github.com/1mcp-app/agent/pull/426)
 * @RCrushMe made their first contribution
 * @Quentin-M made their first contribution in [#414](https://github.com/1mcp-app/agent/pull/414)
-* @Congee-wine made their first contribution in [#416](https://github.com/1mcp-app/agent/pull/416)
+* @winecongee made their first contribution in [#416](https://github.com/1mcp-app/agent/pull/416)
 * @adity982 made their first contribution in [#398](https://github.com/1mcp-app/agent/pull/398)
 
 ## [0.34.4] - 2026-07-21
@@ -1373,6 +1379,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * @xizhibei made their first contribution in [#1](https://github.com/1mcp-app/agent/pull/1)
 * @dependabot[bot] made their first contribution
 
+[0.40.4]: https://github.com/1mcp-app/agent/compare/v0.40.3..v0.40.4
 [0.40.3]: https://github.com/1mcp-app/agent/compare/v0.40.2..v0.40.3
 [0.40.2]: https://github.com/1mcp-app/agent/compare/v0.40.1..v0.40.2
 [0.40.1]: https://github.com/1mcp-app/agent/compare/v0.40.0..v0.40.1
