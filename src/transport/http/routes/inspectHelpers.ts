@@ -215,6 +215,14 @@ export function deriveServerState(
     switch (connection.status) {
       case ClientStatus.Connected:
         return { status: 'connected', available: true };
+      case ClientStatus.Sleeping:
+        if (connection.sleep?.state === 'release-failed' || connection.sleep?.state === 'stopped') {
+          return { status: 'error', available: false };
+        }
+        if (connection.sleep?.state === 'wake-failed' && Date.now() < (connection.sleep.retryAt ?? 0)) {
+          return { status: 'error', available: false };
+        }
+        return { status: 'sleeping', available: true };
       case ClientStatus.Disconnected:
         return { status: 'disconnected', available: false };
       case ClientStatus.Error:

@@ -61,8 +61,14 @@ import {
   toProtocolTools,
 } from '@src/sdk/contracts/index.js';
 import type { ContextData } from '@src/types/context.js';
+import { isCallableServerStatus } from '@src/types/serverStatus.js';
 
 import { z } from 'zod';
+
+const legacySleepHealthSchema = z.object({
+  name: z.string(),
+  state: z.enum(['sleeping', 'waking', 'releasing', 'awake', 'connected']),
+});
 
 const deferredPreparationSchema = z.object({
   preparation: z.object({ state: z.string() }).loose(),
@@ -389,8 +395,17 @@ async function checkServerStatus(
       return { status: 'error', message: `Invalid response from ${API_INSPECT_ENDPOINT}.` };
     }
     const server = parsed.data;
-    if (server.status === 'connected' && server.available) {
+    if (isCallableServerStatus(server.status) && server.available) {
       return undefined;
+    }
+
+    // Older runtimes expose Backend Sleep through health but report a disconnected
+    // transport through inspect. Only probe a static target visible to this caller.
+    if (server.status === 'disconnected' && server.type === 'external' && server.server === serverName) {
+      const health = await apiClient.get<unknown>(`/health/mcp/${encodeURIComponent(serverName)}`);
+      if (health.ok && legacySleepHealthSchema.safeParse(health.data).data?.name === serverName) {
+        return undefined;
+      }
     }
 
     if (server.status === 'pending' || server.status === 'loading') {

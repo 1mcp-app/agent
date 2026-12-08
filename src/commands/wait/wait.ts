@@ -12,6 +12,7 @@ import { inspectServersResultSchema, type InspectServerSummary } from '@src/comm
 import type { ProjectSelectionOptions } from '@src/commands/shared/projectSelectionOptions.js';
 import { API_INSPECT_ENDPOINT } from '@src/constants/api.js';
 import type { GlobalOptions } from '@src/globalOptions.js';
+import { isCallableServerStatus } from '@src/types/serverStatus.js';
 
 import { z } from 'zod';
 
@@ -166,7 +167,7 @@ export async function waitForServers(
     lastServers = selected;
     throwForTerminalState(selected, context.options.server);
 
-    if (selected.every((server) => server.status === 'connected' && server.available)) {
+    if (selected.every((server) => isCallableServerStatus(server.status) && server.available)) {
       return {
         status: 'success',
         value: { kind: 'wait', servers: selected, waitedMs: Date.now() - startedAt },

@@ -24,6 +24,7 @@ import { inspectSearchOptionsSchema, searchInspectTools } from '@src/core/capabi
 import type { GlobalOptions } from '@src/globalOptions.js';
 import { hasHttpErrorCode, type Tool, toProtocolTools } from '@src/sdk/contracts/index.js';
 import type { ContextData } from '@src/types/context.js';
+import { isCallableServerStatus } from '@src/types/serverStatus.js';
 import { isPlainObject } from '@src/utils/typeGuards.js';
 
 import {
@@ -273,7 +274,7 @@ export async function getInspectResult(
         searchSource = {
           server: target.serverName,
           status,
-          available: data.available === true && (status === 'connected' || status === 'unknown'),
+          available: data.available === true && (isCallableServerStatus(status) || status === 'unknown'),
         };
       }
     }

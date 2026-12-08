@@ -1,11 +1,11 @@
 ---
 title: Wait Command - Wait for Static MCP Servers
-description: Wait for configured static MCP servers to become connected and available before invoking tools.
+description: Wait for configured static MCP servers to become available before invoking tools.
 ---
 
 # Wait Command
 
-Wait for enabled configured static MCP servers to become connected and available through the authenticated `/api/v1/inspect` status contract.
+Wait for enabled configured static MCP servers to become available through the authenticated `/api/v1/inspect` status contract.
 
 ```bash
 1mcp wait [server] [options]
@@ -24,6 +24,6 @@ Without a server, `wait` covers all matching configured static servers. Template
 
 ## Behavior
 
-Success requires every requested server to report `connected` and `available`. `failed`, `cancelled`, `awaiting_oauth`, and unavailable terminal states stop immediately with a structured nonzero error. A timeout includes the last observed states and a recovery command. Waiting never cancels background loading.
+Success requires every requested server to report `available: true` with status `connected` or `sleeping`. Waiting leaves sleeping backends asleep. `failed`, `cancelled`, `awaiting_oauth`, and unavailable terminal states stop immediately with a structured nonzero error. A timeout includes the last observed states and a recovery command. Waiting never cancels background loading.
 
 Use `wait` before `run` when a script must depend on a newly started backend. `run` also checks inspect status before its REST-to-MCP fallback and returns `server_loading` with the same recovery command when the backend is still loading.

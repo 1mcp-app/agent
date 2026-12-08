@@ -27,7 +27,7 @@ description: 使用 inspect 命令列出服务器、检查服务器工具，并�
 - 在 target 为 `<server>` 时列出该服务器的工具
 - 在 target 为 `<server>/<tool>` 时输出工具 schema 摘要
 
-支持时，`inspect` 会优先使用已认证的 `/api/v1/inspect` 端点，否则回退到 MCP 协议。它会在首个能力快照发布前报告已配置静态服务器的启动状态；脚本需要等待 `connected` 且 `available: true` 时请使用 [`wait`](/zh/commands/wait)。
+支持时，`inspect` 会优先使用已认证的 `/api/v1/inspect` 端点，否则回退到 MCP 协议。它会在首个能力快照发布前报告已配置静态服务器的启动状态；脚本需要等待服务器报告 `available: true` 且状态为 `connected` 或 `sleeping` 时请使用 [`wait`](/zh/commands/wait)。
 
 它的核心作用，是把 `instructions` 提供的全局清单进一步收窄成一个 server，或者一个具体 tool 的 schema。仅在清单、适用指令、能力或工具参数结构缺失或需要刷新时检查服务器和工具；否则复用已知参数结构，并保持项目专属上下文有效。
 

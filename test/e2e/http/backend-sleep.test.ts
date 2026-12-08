@@ -127,6 +127,8 @@ describe('Backend Sleep through the built HTTP API', () => {
 
         // Poll only the owned PID: discovery work must not interfere with the idle sweep.
         await vi.waitFor(() => expect(isAlive(initialPid)).toBe(false), { timeout: 40_000, interval: 250 });
+        const inspect = await fetch(`${baseUrl}/api/v1/inspect?target=sleeper`);
+        expect(await inspect.json()).toMatchObject({ status: 'sleeping', available: true });
         const sleeping = await list();
         expect(sleeping.tools).toEqual(initial.tools);
         expect(sleeping.totalCount).toBe(initial.totalCount);

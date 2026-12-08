@@ -39,6 +39,20 @@ describe('deriveServerState', () => {
     ).toEqual({ status: 'loading', available: false });
   });
 
+  it.each([
+    ['sleeping', undefined, true],
+    ['release-failed', undefined, false],
+    ['stopped', undefined, false],
+    ['wake-failed', Number.MAX_SAFE_INTEGER, false],
+    ['wake-failed', 1, true],
+  ] as const)('reports %s with retry deadline %s as available=%s', (state, retryAt, available) => {
+    const connection = { status: ClientStatus.Sleeping, sleep: { state, retryAt } };
+    expect(deriveServerState('disconnected', false, connection as never)).toEqual({
+      status: available ? 'sleeping' : 'error',
+      available,
+    });
+  });
+
   it('uses the connected client once the loading tracker is ready', () => {
     expect(
       deriveServerState(undefined, undefined, { status: ClientStatus.Connected } as never, {

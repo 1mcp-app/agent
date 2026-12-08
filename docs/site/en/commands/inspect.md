@@ -35,7 +35,7 @@ Depending on the target, `inspect` can:
 - List the exposed tools for a server when the target is `<server>`
 - Show a readable tool schema summary when the target is `<server>/<tool>`
 
-When supported, `inspect` uses the authenticated `/api/v1/inspect` endpoint first and falls back to the MCP protocol when needed. It reports startup states for configured static servers before the first capability snapshot; use [`wait`](/commands/wait) when a script must wait for `connected` with `available: true`.
+When supported, `inspect` uses the authenticated `/api/v1/inspect` endpoint first and falls back to the MCP protocol when needed. It reports startup states for configured static servers before the first capability snapshot; use [`wait`](/commands/wait) when a script must wait for `available: true` with status `connected` or `sleeping`. Waiting leaves sleeping backends asleep.
 
 This is the command that turns the broad inventory from `instructions` into a scoped view. Inspect the server and tool only when their inventory, applicable instructions, capabilities, or schema is missing or needs refreshing. Otherwise, use the known schema while keeping project-specific context current.
 
