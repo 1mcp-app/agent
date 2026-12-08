@@ -1,11 +1,11 @@
 ---
 title: Wait 命令 - 等待静态 MCP 服务器
-description: 在调用工具前等待已配置的静态 MCP 服务器连接完成且可用。
+description: 在调用工具前等待已配置的静态 MCP 服务器就绪。
 ---
 
 # Wait 命令
 
-通过已认证的 `/api/v1/inspect` 状态契约，等待已启用的已配置静态 MCP 服务器变为 `connected` 且 `available: true`。
+通过已认证的 `/api/v1/inspect` 状态契约，等待已启用的已配置静态 MCP 服务器就绪。
 
 ```bash
 1mcp wait [server] [options]
@@ -24,6 +24,6 @@ description: 在调用工具前等待已配置的静态 MCP 服务器连接完�
 
 ## 行为
 
-只有所有请求服务器均为 `connected` 且 `available` 时才成功。`failed`、`cancelled`、`awaiting_oauth` 和不可用终态会立即以结构化非零错误结束。超时会包含最后观察到的状态和恢复命令。等待绝不会取消后台加载。
+所有选定的服务器都报告 `available: true`，且状态为 `connected` 或 `sleeping` 时，命令才会成功。等待期间不会唤醒休眠的服务器。`failed`、`cancelled`、`awaiting_oauth` 和不可用终态会立即以结构化非零错误结束。超时会包含最后观察到的状态和恢复命令。等待绝不会取消后台加载。
 
 当脚本依赖刚启动的后端时，请在 `run` 前使用 `wait`。`run` 也会在 REST-to-MCP 回退前检查 inspect 状态；后端仍在加载时会返回带相同恢复命令的 `server_loading`。

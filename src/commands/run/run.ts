@@ -67,7 +67,7 @@ import { z } from 'zod';
 
 const legacySleepHealthSchema = z.object({
   name: z.string(),
-  state: z.enum(['sleeping', 'waking', 'releasing']),
+  state: z.enum(['sleeping', 'waking', 'releasing', 'awake', 'connected']),
 });
 
 const deferredPreparationSchema = z.object({

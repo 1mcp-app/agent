@@ -667,7 +667,12 @@ describe('runCommand REST-first path', () => {
     expect(cache?.hasRestEndpoint).toBe(true);
   });
 
-  it.each(['sleeping', 'disconnected'])('wakes a sleeping backend when inspect reports %s', async (status) => {
+  it.each([
+    ['sleeping', undefined],
+    ['disconnected', 'sleeping'],
+    ['disconnected', 'awake'],
+    ['disconnected', 'connected'],
+  ])('dispatches once for inspect %s and health %s', async (status, healthState) => {
     mockFetch.mockResolvedValueOnce(
       makeRestResponse(200, {
         kind: 'server',
@@ -677,8 +682,8 @@ describe('runCommand REST-first path', () => {
         available: status === 'sleeping',
       }),
     );
-    if (status === 'disconnected') {
-      mockFetch.mockResolvedValueOnce(makeRestResponse(200, { name: 'runner', state: 'sleeping' }));
+    if (healthState) {
+      mockFetch.mockResolvedValueOnce(makeRestResponse(200, { name: 'runner', state: healthState }));
     }
     mockFetch.mockResolvedValueOnce(makeTextResponse(404, 'Not Found'));
     mockFetch.mockResolvedValueOnce(makeRestResponse(200, { result: { content: [{ type: 'text', text: 'awake' }] } }));
