@@ -667,6 +667,48 @@ describe('runCommand REST-first path', () => {
     expect(cache?.hasRestEndpoint).toBe(true);
   });
 
+  it.each(['sleeping', 'disconnected'])('wakes a sleeping backend when inspect reports %s', async (status) => {
+    mockFetch.mockResolvedValueOnce(
+      makeRestResponse(200, {
+        kind: 'server',
+        type: 'external',
+        server: 'runner',
+        status,
+        available: status === 'sleeping',
+      }),
+    );
+    if (status === 'disconnected') {
+      mockFetch.mockResolvedValueOnce(makeRestResponse(200, { name: 'runner', state: 'sleeping' }));
+    }
+    mockFetch.mockResolvedValueOnce(makeTextResponse(404, 'Not Found'));
+    mockFetch.mockResolvedValueOnce(makeRestResponse(200, { result: { content: [{ type: 'text', text: 'awake' }] } }));
+    const stdout = vi.spyOn(process.stdout, 'write').mockReturnValue(true);
+    const { runCommand } = await import('./run.js');
+    await runCommand({ tool: 'runner/echo_args', args: '{}', format: 'text', 'config-dir': cacheDir });
+    expect(stdout).toHaveBeenCalledWith('awake\n');
+    expect(mockFetch).toHaveBeenCalledTimes(status === 'sleeping' ? 3 : 4);
+    expect(transportState.instances).toHaveLength(0);
+  });
+
+  it('keeps an actual disconnect terminal on older runtimes', async () => {
+    mockFetch.mockResolvedValueOnce(
+      makeRestResponse(200, {
+        kind: 'server',
+        type: 'external',
+        server: 'runner',
+        status: 'disconnected',
+        available: false,
+      }),
+    );
+    mockFetch.mockResolvedValueOnce(makeRestResponse(503, { name: 'runner', state: 'crash-loop' }));
+    const stderr = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
+    const { runCommand } = await import('./run.js');
+    await runCommand({ tool: 'runner/echo_args', args: '{}', format: 'text', 'config-dir': cacheDir });
+    expect(stderr.mock.calls.join('')).toContain('server_unavailable');
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+    expect(transportState.instances).toHaveLength(0);
+  });
+
   it('returns server_loading before attempting a REST or MCP tool invocation', async () => {
     mockFetch.mockResolvedValueOnce(
       makeRestResponse(200, { kind: 'server', server: 'runner', status: 'loading', available: false }),

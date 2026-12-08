@@ -3,6 +3,7 @@ export const CLIENT_SERVER_STATUSES = [
   'loading',
   'initializing',
   'connected',
+  'sleeping',
   'failed',
   'awaiting_oauth',
   'cancelled',
@@ -12,3 +13,7 @@ export const CLIENT_SERVER_STATUSES = [
 ] as const;
 
 export type ClientServerStatus = (typeof CLIENT_SERVER_STATUSES)[number];
+
+export function isCallableServerStatus(status: string): boolean {
+  return status === 'connected' || status === 'sleeping';
+}

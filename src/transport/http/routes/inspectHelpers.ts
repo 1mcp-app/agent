@@ -215,6 +215,8 @@ export function deriveServerState(
     switch (connection.status) {
       case ClientStatus.Connected:
         return { status: 'connected', available: true };
+      case ClientStatus.Sleeping:
+        return { status: 'sleeping', available: true };
       case ClientStatus.Disconnected:
         return { status: 'disconnected', available: false };
       case ClientStatus.Error:
