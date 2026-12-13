@@ -648,12 +648,12 @@ export class SDKOAuthServerProvider implements OAuthServerProvider {
 }
 
 function createConsentPageCsp(client: OAuthClientInformationFull, requestedRedirectUri: string): string {
-  const callbackOrigin = getValidatedLoopbackCallbackOrigin(client.redirect_uris, requestedRedirectUri);
-  const formAction = callbackOrigin ? `form-action 'self' ${callbackOrigin};` : "form-action 'self';";
+  const callbackTarget = getValidatedCallbackFormActionTarget(client.redirect_uris, requestedRedirectUri);
+  const formAction = callbackTarget ? `form-action 'self' ${callbackTarget};` : "form-action 'self';";
   return `default-src 'none'; ${formAction} ${OAUTH_CONSENT_PAGE_CSP_SUFFIX}`;
 }
 
-function getValidatedLoopbackCallbackOrigin(
+function getValidatedCallbackFormActionTarget(
   registeredRedirectUris: string[],
   requestedRedirectUri: string,
 ): string | null {
@@ -664,24 +664,49 @@ function getValidatedLoopbackCallbackOrigin(
     return null;
   }
 
-  if (!LOOPBACK_HOSTS.has(requested.hostname)) {
+  if (LOOPBACK_HOSTS.has(requested.hostname)) {
+    const matchesRegisteredLoopback = registeredRedirectUris.some((registeredRedirectUri) => {
+      try {
+        const registered = new URL(registeredRedirectUri);
+        return (
+          LOOPBACK_HOSTS.has(registered.hostname) &&
+          requested.protocol === registered.protocol &&
+          requested.hostname === registered.hostname &&
+          requested.pathname === registered.pathname &&
+          requested.search === registered.search
+        );
+      } catch {
+        return false;
+      }
+    });
+
+    return matchesRegisteredLoopback ? requested.origin : null;
+  }
+
+  // Non-loopback clients such as Antigravity (https://antigravity.google/oauth-callback)
+  // require their exact registered HTTPS callback path in form-action so browsers allow
+  // following the post-consent 302 redirect without opening the entire origin or HTTP.
+  if (requested.protocol !== 'https:') {
     return null;
   }
 
-  const matchesRegistered = registeredRedirectUris.some((registeredRedirectUri) => {
+  const matchesExactRegisteredHttps = registeredRedirectUris.some((registeredRedirectUri) => {
     try {
       const registered = new URL(registeredRedirectUri);
       return (
-        LOOPBACK_HOSTS.has(registered.hostname) &&
-        requested.protocol === registered.protocol &&
-        requested.hostname === registered.hostname &&
-        requested.pathname === registered.pathname &&
-        requested.search === registered.search
+        registered.protocol === 'https:' &&
+        !LOOPBACK_HOSTS.has(registered.hostname) &&
+        requested.href === registered.href
       );
     } catch {
       return false;
     }
   });
 
-  return matchesRegistered ? requested.origin : null;
+  if (!matchesExactRegisteredHttps) {
+    return null;
+  }
+
+  const candidate = `${requested.origin}${requested.pathname}`;
+  return /[\s;,'"]/u.test(candidate) ? null : candidate;
 }

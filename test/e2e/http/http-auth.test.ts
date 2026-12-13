@@ -281,9 +281,23 @@ describe('HTTP Transport Authentication E2E', () => {
       }
     }
 
-    // Step 2: Test well-known OAuth protected resource endpoint (only if server is ready)
+    // Step 2: Test well-known OAuth protected resource endpoints (path-specific /mcp per RFC 9728 + root fallback)
     if (serverReady) {
       try {
+        const mcpProtectedResourceResponse = await fetch(`${baseUrl}/.well-known/oauth-protected-resource/mcp`, {
+          signal: AbortSignal.timeout(5000),
+        });
+        expect(mcpProtectedResourceResponse.status).toBe(200);
+        const mcpProtectedResourceMetadata = await mcpProtectedResourceResponse.json();
+        expect(mcpProtectedResourceMetadata).toHaveProperty('resource');
+        expect(mcpProtectedResourceMetadata).toHaveProperty('authorization_servers');
+        expect(mcpProtectedResourceMetadata).toHaveProperty('scopes_supported');
+        expect(mcpProtectedResourceMetadata.resource).toMatch(/http:\/\/(localhost|127\.0\.0\.1):\d+\/mcp$/);
+        expect(mcpProtectedResourceMetadata.authorization_servers).toEqual(
+          expect.arrayContaining([expect.stringMatching(/http:\/\/(localhost|127\.0\.0\.1):\d+\//)]),
+        );
+        expect(mcpProtectedResourceMetadata.scopes_supported).toEqual(expect.arrayContaining(['tag:echo', 'tag:test']));
+
         const protectedResourceResponse = await fetch(`${baseUrl}/.well-known/oauth-protected-resource`, {
           signal: AbortSignal.timeout(5000),
         });
@@ -318,7 +332,7 @@ describe('HTTP Transport Authentication E2E', () => {
     if (serverReady) {
       try {
         const invalidPaths = [
-          `${baseUrl}/.well-known/oauth-protected-resource/mcp`,
+          `${baseUrl}/.well-known/oauth-protected-resource/nonexistent`,
           `${baseUrl}/.well-known/oauth-authorization-server/mcp`,
         ];
 

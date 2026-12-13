@@ -258,6 +258,92 @@ describe('OAuth loopback consent browser flow', () => {
       await context.close();
     }
   }, 30_000);
+
+  it('completes DCR, registered HTTPS callback consent (Antigravity-style), and PKCE exchange without CSP block', async () => {
+    const httpsCallbackUrl = 'https://antigravity.google/oauth-callback';
+    const registrationResponse = await fetch(`${authBaseUrl}/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        client_name: 'Google Antigravity',
+        redirect_uris: [httpsCallbackUrl],
+        grant_types: ['authorization_code', 'refresh_token'],
+        response_types: ['code'],
+        token_endpoint_auth_method: 'none',
+      }),
+    });
+    expect(registrationResponse.status, await registrationResponse.clone().text()).toBe(201);
+    const client = registeredClientSchema.parse(await registrationResponse.json());
+
+    const codeVerifier = randomBytes(48).toString('base64url');
+    const codeChallenge = createHash('sha256').update(codeVerifier).digest('base64url');
+    const resource = `${authBaseUrl}/mcp`;
+    const authorizationUrl = new URL(`${authBaseUrl}/authorize`);
+    authorizationUrl.search = new URLSearchParams({
+      response_type: 'code',
+      client_id: client.client_id,
+      redirect_uri: httpsCallbackUrl,
+      scope: 'tag:test',
+      state: 'https-callback-state',
+      code_challenge: codeChallenge,
+      code_challenge_method: 'S256',
+      resource,
+    }).toString();
+
+    const context = await browser.newContext();
+    await context.addCookies([
+      {
+        name: ADMIN_SESSION_COOKIE_NAME,
+        value: operatorSession,
+        domain: '127.0.0.1',
+        path: '/admin',
+        httpOnly: true,
+        sameSite: 'Strict',
+      },
+    ]);
+    const page = await context.newPage();
+    try {
+      let interceptedCallback: URL | undefined;
+      await page.route('https://antigravity.google/oauth-callback*', async (route) => {
+        interceptedCallback = new URL(route.request().url());
+        await route.fulfill({
+          status: 200,
+          contentType: 'text/plain',
+          body: 'Authorization complete',
+        });
+      });
+
+      const consentResponse = await page.goto(authorizationUrl.toString());
+      expect(consentResponse?.status()).toBe(200);
+      expect(consentResponse?.headers()['content-security-policy']).toContain(
+        `form-action 'self' ${httpsCallbackUrl};`,
+      );
+
+      await Promise.all([
+        page.waitForURL('https://antigravity.google/oauth-callback*'),
+        page.getByRole('button', { name: 'Approve' }).click(),
+      ]);
+      expect(interceptedCallback).toBeDefined();
+      expect(interceptedCallback?.searchParams.get('state')).toBe('https-callback-state');
+      const authorizationCode = interceptedCallback?.searchParams.get('code');
+      expect(authorizationCode).toMatch(/^code-/);
+
+      const tokenResponse = await postForm(`${authBaseUrl}/token`, {
+        grant_type: 'authorization_code',
+        client_id: client.client_id,
+        code: authorizationCode!,
+        redirect_uri: httpsCallbackUrl,
+        code_verifier: codeVerifier,
+        resource,
+      });
+      expect(tokenResponse.status, await tokenResponse.clone().text()).toBe(200);
+      const tokens = tokenResponseSchema.parse(await tokenResponse.json());
+      expect(tokens.access_token).toMatch(/^tk-/);
+      expect(tokens.refresh_token).toMatch(/^rt-/);
+    } finally {
+      await context.close();
+    }
+  }, 30_000);
 });
 
 function waitForCallback(timeoutMs = 10_000): Promise<URL> {
