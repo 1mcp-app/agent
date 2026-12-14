@@ -35,7 +35,7 @@ The Admin Console is a separate surface. Its browser routes use the Admin Sessio
 
 The root metadata endpoint at `/.well-known/oauth-protected-resource` (plus `/.well-known/oauth-protected-resource<basePath>` for path-bearing external URLs) remains available for `/sse`, `/api/v1`, and legacy clients.
 
-On `/mcp`, 1MCP accepts access tokens issued for `<externalUrl>/mcp` or for the configured root `<externalUrl>/`. Tokens bound to any other resource fail with `401 Unauthorized`.
+On `/mcp`, 1MCP accepts access tokens issued for `<externalUrl>/mcp` or for the exact root `resource` advertised by root metadata (`new URL(<externalUrl>).href`). Tokens bound to any other resource fail with `401 Unauthorized`.
 
 ## Approving client access
 

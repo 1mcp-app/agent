@@ -35,7 +35,7 @@ Admin Console 是独立的访问面。其浏览器路由使用 Admin Session 登
 
 根路径元数据端点 `/.well-known/oauth-protected-resource`（以及带路径前缀外部 URL 对应的 `/.well-known/oauth-protected-resource<basePath>`）继续为 `/sse`、`/api/v1` 和旧版客户端保留。
 
-`/mcp` 端点同时接受受众为 `<externalUrl>/mcp` 或已配置根路径 `<externalUrl>/` 的访问令牌，以兼容既有授权；绑定到其他资源的令牌会被拒绝并返回 `401 Unauthorized`。
+`/mcp` 端点同时接受受众为 `<externalUrl>/mcp` 或根元数据 `resource` 所公布的根资源（即 `new URL(<externalUrl>).href`）的访问令牌，以兼容既有授权；绑定到其他资源的令牌会被拒绝并返回 `401 Unauthorized`。
 
 ## 批准客户端访问
 
