@@ -41,7 +41,7 @@ Admin Console 是独立的访问面。其浏览器路由使用 Admin Session 登
 
 批准 MCP 客户端之前，先运行 `1mcp admin create` 创建管理员。公开的 `/authorize` 端点会跳转到 `/admin/oauth/authorize`，该页面要求有效的管理员会话。若页面提示登录，请在链接打开的标签页中登录 `/admin`，再刷新授权页面。批准和拒绝请求都必须携带当前会话的 CSRF 令牌。禁用管理界面或未创建管理员时，无法通过浏览器批准访问；MCP 访问令牌不能代替管理员会话。
 
-浏览器同意页跳转同时支持回环回调（RFC 8252）以及已精确注册的非回环 `https:` 回调（例如 `https://antigravity.google/oauth-callback`）。同意页的 `Content-Security-Policy` `form-action` 指令仅允许 `'self'` 加上经过校验的回环源或精确注册的 HTTPS 回调路径；非回环 `http:` 回调、通配符主机、根路径（`/`）和末尾带斜杠的路径不会加入 `form-action`，避免浏览器策略被隐式放宽。
+浏览器同意页跳转支持已注册的回环回调（RFC 8252）以及已精确注册的非回环 `https:` 回调（例如 `https://antigravity.google/oauth-callback`）。同意页的 `Content-Security-Policy` `form-action` 指令允许 `'self'` 加上经过校验的回环源，或精确注册的非回环 HTTPS 回调路径。对于非回环回调，`http:` URL、未注册 URI、通配符主机、根路径（`/`）和末尾带斜杠的路径均不会加入 `form-action`，以避免浏览器策略超出已注册的回调路径。
 
 本地 `1mcp auth login` 只有在验证所选本地运行时，并证明持有仅属主可读的凭据后，才能自动签发令牌。远程上下文需要显式提供令牌。详见 [auth 命令](/zh/commands/auth)。
 
