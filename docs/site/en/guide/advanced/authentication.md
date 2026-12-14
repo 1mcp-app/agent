@@ -31,11 +31,11 @@ The Admin Console is a separate surface. Its browser routes use the Admin Sessio
 
 ## Protected Resource Discovery and Token Audience
 
-1MCP serves RFC 9728 Protected Resource Metadata at `/.well-known/oauth-protected-resource/mcp` (or `/.well-known/oauth-protected-resource<basePath>/mcp` when `--external-url` includes a path prefix). Unauthorized requests to `/mcp` return a `WWW-Authenticate` challenge whose `resource_metadata` URL points to that endpoint, and the metadata advertises `<externalUrl>/mcp` as `resource`.
+1MCP serves RFC 9728 Protected Resource Metadata at `/.well-known/oauth-protected-resource/mcp` (or `/.well-known/oauth-protected-resource<basePath>/mcp` when `--external-url` includes a path prefix). Unauthorized requests to `/mcp` return a `WWW-Authenticate` challenge whose `resource_metadata` URL points to that endpoint, and the metadata advertises the canonical `/mcp` endpoint URL as `resource` (for example, `https://example.com/mcp` or `https://example.com/tenant/mcp`, without duplicate slashes).
 
 The root metadata endpoint at `/.well-known/oauth-protected-resource` (plus `/.well-known/oauth-protected-resource<basePath>` for path-bearing external URLs) remains available for `/sse`, `/api/v1`, and legacy clients.
 
-On `/mcp`, 1MCP accepts access tokens issued for `<externalUrl>/mcp` or for the exact root `resource` advertised by root metadata (`new URL(<externalUrl>).href`). Tokens bound to any other resource fail with `401 Unauthorized`.
+On `/mcp`, 1MCP accepts access tokens issued for the exact `resource` advertised by the `/mcp` metadata or for the exact root `resource` advertised by root metadata (`new URL(<externalUrl>).href`). Tokens bound to any other resource fail with `401 Unauthorized`.
 
 ## Approving client access
 
