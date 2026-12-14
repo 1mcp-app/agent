@@ -572,6 +572,10 @@ export class ExpressServer {
     const oauthRoutes = createOAuthRoutes(this.oauthProvider, this.loadingManager, oauthFlow, consentGuard);
     this.app.use(createOperatorConsentRoutes(authRouter, oauthRoutes, consentGuard));
     this.app.use(authRouter);
+    const issuerResourcePath = issuerUrl.pathname.replace(/\/+$/, '');
+    if (issuerResourcePath) {
+      this.app.use(`/.well-known/oauth-protected-resource${issuerResourcePath}`, rootProtectedResourceRouter);
+    }
     this.app.use('/.well-known/oauth-protected-resource', rootProtectedResourceRouter);
     this.app.use('/oauth', oauthRoutes);
     const adminRoutes = createAdminRoutes({

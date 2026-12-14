@@ -1,3 +1,5 @@
+import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
+
 import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import { createServer, type Server } from 'node:http';
@@ -77,7 +79,8 @@ async function postForm(url: string, fields: Record<string, string>, headers: Re
   });
 }
 
-async function postMcpInitialize(mcpUrl: string, bearerToken?: string) {
+/** Raw HTTP probe used only for unauthenticated 401 discovery and rejected-token error checks. */
+async function probeMcpUnauthorized(mcpUrl: string, bearerToken?: string) {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     Accept: 'application/json, text/event-stream',
@@ -95,26 +98,34 @@ async function postMcpInitialize(mcpUrl: string, bearerToken?: string) {
       params: {
         protocolVersion: '2025-06-18',
         capabilities: {},
-        clientInfo: { name: 'oauth-client-flow-test', version: '1.0.0' },
+        clientInfo: { name: 'oauth-client-flow-probe', version: '1.0.0' },
       },
     }),
   });
 }
 
-async function parseJsonRpcResponse(response: Response): Promise<Record<string, unknown>> {
-  const contentType = response.headers.get('content-type') ?? '';
-  const body = await response.text();
-  if (contentType.includes('text/event-stream')) {
-    const dataLine = body
-      .split('\n')
-      .map((line) => line.trim())
-      .find((line) => line.startsWith('data: '));
-    if (!dataLine) {
-      throw new Error(`Expected SSE JSON-RPC data line, received: ${body}`);
-    }
-    return JSON.parse(dataLine.slice('data: '.length)) as Record<string, unknown>;
-  }
-  return JSON.parse(body) as Record<string, unknown>;
+/** Connects an MCP SDK Client over StreamableHTTPClientTransport with a swappable Bearer token for refresh continuity. */
+async function connectSdkClient(mcpUrl: string, initialToken: string) {
+  let activeToken = initialToken;
+  const transport = new StreamableHTTPClientTransport(new URL(mcpUrl), {
+    fetch: (input, init) => {
+      const headers = new Headers(init?.headers);
+      headers.set('Authorization', `Bearer ${activeToken}`);
+      return fetch(input, { ...init, headers });
+    },
+  });
+  const client = new Client({ name: 'oauth-client-flow-test', version: '1.0.0' });
+  await client.connect(transport);
+  return {
+    client,
+    transport,
+    setToken(nextToken: string) {
+      activeToken = nextToken;
+    },
+    async close() {
+      await client.close();
+    },
+  };
 }
 
 describe('Inbound OAuth happy flows for agy, codex, and claude clients', () => {
@@ -185,7 +196,7 @@ describe('Inbound OAuth happy flows for agy, codex, and claude clients', () => {
       },
     });
 
-    ServerManager.resetInstance();
+    await ServerManager.resetInstance();
     const serverManager = ServerManager.getOrCreateInstance(
       { name: '1mcp-oauth-client-flow-test', version: '1.0.0' },
       { capabilities: { tools: {}, resources: {}, prompts: {}, completions: {}, logging: {} } },
@@ -206,7 +217,7 @@ describe('Inbound OAuth happy flows for agy, codex, and claude clients', () => {
 
   afterAll(async () => {
     expressServer?.shutdown();
-    ServerManager.resetInstance();
+    await ServerManager.resetInstance();
     AgentConfigManager.getInstance().updateConfig(originalConfig);
     ConfigContext.getInstance().reset();
     httpServer?.closeAllConnections();
@@ -302,9 +313,9 @@ describe('Inbound OAuth happy flows for agy, codex, and claude clients', () => {
     return { clientId, tokens };
   }
 
-  it('completes the agy (Antigravity CLI) happy flow with strict /mcp PRM matching and HTTPS callback CSP', async () => {
-    // 1. Unauthenticated initialize must advertise /.well-known/oauth-protected-resource/mcp
-    const unauth = await postMcpInitialize(mcpUrl);
+  it('completes the agy (Antigravity CLI) happy flow with strict /mcp PRM matching, HTTPS callback CSP, SDK session, and refresh continuation', async () => {
+    // 1. Unauthenticated probe must advertise /.well-known/oauth-protected-resource/mcp
+    const unauth = await probeMcpUnauthorized(mcpUrl);
     expect(unauth.status).toBe(401);
     const metadataUrl = extractResourceMetadataUrl(unauth.headers.get('www-authenticate'));
     expect(metadataUrl).toBe(`${baseUrl}/.well-known/oauth-protected-resource/mcp`);
@@ -336,35 +347,37 @@ describe('Inbound OAuth happy flows for agy, codex, and claude clients', () => {
       scope: 'tag:homelab',
     });
 
-    // 5. Authenticated MCP initialize succeeds with token bound to /mcp resource
-    const initResponse = await postMcpInitialize(mcpUrl, tokens.access_token);
-    expect(initResponse.status, await initResponse.clone().text()).toBe(200);
-    expect(initResponse.headers.get('mcp-session-id')).toBeTruthy();
-    const initPayload = await parseJsonRpcResponse(initResponse);
-    expect(initPayload).toMatchObject({
-      jsonrpc: '2.0',
-      id: 1,
-      result: {
-        serverInfo: { name: '1mcp-oauth-client-flow-test' },
-      },
-    });
+    // 5. Connect with the MCP SDK client (initialize + notifications/initialized) and list tools on the live session
+    const session = await connectSdkClient(mcpUrl, tokens.access_token);
+    try {
+      const initialSessionId = session.transport.sessionId;
+      expect(initialSessionId).toBeTruthy();
+      expect(session.client.getServerVersion()?.name).toBe('1mcp-oauth-client-flow-test');
+      const initialTools = await session.client.listTools();
+      expect(Array.isArray(initialTools.tools)).toBe(true);
 
-    // 6. Refresh token rotation preserves /mcp resource binding and succeeds on /mcp
-    expect(tokens.refresh_token).toBeTruthy();
-    const refreshResponse = await postForm(`${baseUrl}/token`, {
-      grant_type: 'refresh_token',
-      client_id: clientId,
-      refresh_token: tokens.refresh_token!,
-      resource: mcpUrl,
-    });
-    expect(refreshResponse.status, await refreshResponse.clone().text()).toBe(200);
-    const refreshed = tokenResponseSchema.parse(await refreshResponse.json());
-    const reinitResponse = await postMcpInitialize(mcpUrl, refreshed.access_token);
-    expect(reinitResponse.status).toBe(200);
+      // 6. Rotate refresh token and continue using the existing authenticated session
+      expect(tokens.refresh_token).toBeTruthy();
+      const refreshResponse = await postForm(`${baseUrl}/token`, {
+        grant_type: 'refresh_token',
+        client_id: clientId,
+        refresh_token: tokens.refresh_token!,
+        resource: mcpUrl,
+      });
+      expect(refreshResponse.status, await refreshResponse.clone().text()).toBe(200);
+      const refreshed = tokenResponseSchema.parse(await refreshResponse.json());
+
+      session.setToken(refreshed.access_token);
+      const continuedTools = await session.client.listTools();
+      expect(Array.isArray(continuedTools.tools)).toBe(true);
+      expect(session.transport.sessionId).toBe(initialSessionId);
+    } finally {
+      await session.close();
+    }
   });
 
   it('completes the codex happy flow with cross-port loopback DCR and both /mcp and legacy root resources', async () => {
-    const unauth = await postMcpInitialize(mcpUrl);
+    const unauth = await probeMcpUnauthorized(mcpUrl);
     expect(unauth.status).toBe(401);
     const metadataUrl = extractResourceMetadataUrl(unauth.headers.get('www-authenticate'));
     expect(metadataUrl).toBe(`${baseUrl}/.well-known/oauth-protected-resource/mcp`);
@@ -385,8 +398,14 @@ describe('Inbound OAuth happy flows for agy, codex, and claude clients', () => {
       state: 'codex-mcp-state',
       scope: 'tag:homelab',
     });
-    const mcpInit = await postMcpInitialize(mcpUrl, mcpTokens.access_token);
-    expect(mcpInit.status).toBe(200);
+    const mcpSession = await connectSdkClient(mcpUrl, mcpTokens.access_token);
+    try {
+      expect(mcpSession.transport.sessionId).toBeTruthy();
+      const tools = await mcpSession.client.listTools();
+      expect(Array.isArray(tools.tools)).toBe(true);
+    } finally {
+      await mcpSession.close();
+    }
 
     // Existing Codex grants bound to root resource also remain valid on /mcp
     const { tokens: rootTokens } = await runOAuthConsentAndTokenExchange({
@@ -398,12 +417,18 @@ describe('Inbound OAuth happy flows for agy, codex, and claude clients', () => {
       state: 'codex-root-state',
       scope: 'tag:homelab',
     });
-    const rootInit = await postMcpInitialize(mcpUrl, rootTokens.access_token);
-    expect(rootInit.status).toBe(200);
+    const rootSession = await connectSdkClient(mcpUrl, rootTokens.access_token);
+    try {
+      expect(rootSession.transport.sessionId).toBeTruthy();
+      const tools = await rootSession.client.listTools();
+      expect(Array.isArray(tools.tools)).toBe(true);
+    } finally {
+      await rootSession.close();
+    }
   });
 
   it('completes the claude (Claude Code) happy flow with localhost loopback DCR and /mcp resource', async () => {
-    const unauth = await postMcpInitialize(mcpUrl);
+    const unauth = await probeMcpUnauthorized(mcpUrl);
     expect(unauth.status).toBe(401);
     const metadataUrl = extractResourceMetadataUrl(unauth.headers.get('www-authenticate'));
     const prm = protectedResourceSchema.parse(await (await fetch(metadataUrl)).json());
@@ -419,9 +444,14 @@ describe('Inbound OAuth happy flows for agy, codex, and claude clients', () => {
       scope: 'tag:homelab',
     });
 
-    const initResponse = await postMcpInitialize(mcpUrl, tokens.access_token);
-    expect(initResponse.status).toBe(200);
-    expect(initResponse.headers.get('mcp-session-id')).toBeTruthy();
+    const session = await connectSdkClient(mcpUrl, tokens.access_token);
+    try {
+      expect(session.transport.sessionId).toBeTruthy();
+      const tools = await session.client.listTools();
+      expect(Array.isArray(tools.tools)).toBe(true);
+    } finally {
+      await session.close();
+    }
   });
 
   it('rejects unknown PRM paths with 404 and rejects tokens issued for a different resource path', async () => {
@@ -438,7 +468,7 @@ describe('Inbound OAuth happy flows for agy, codex, and claude clients', () => {
       scope: 'tag:homelab',
     });
 
-    const rejected = await postMcpInitialize(mcpUrl, wrongPathTokens.access_token);
+    const rejected = await probeMcpUnauthorized(mcpUrl, wrongPathTokens.access_token);
     expect(rejected.status).toBe(401);
     expect(extractResourceMetadataUrl(rejected.headers.get('www-authenticate'))).toBe(
       `${baseUrl}/.well-known/oauth-protected-resource/mcp`,
