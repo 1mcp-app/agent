@@ -298,6 +298,49 @@ describe('SDKOAuthProvider', () => {
       );
     });
 
+    it('excludes wildcard hosts, root paths, and trailing-slash HTTPS callbacks from consent form-action', async () => {
+      const broadenedCallbackUris = [
+        'https://*.example.test/oauth-callback',
+        'https://*/oauth-callback',
+        'https://client.example.test',
+        'https://client.example.test/',
+        'https://client.example.test/oauth/',
+        'https://client.example.test/oauth%2f',
+      ];
+
+      for (const redirectUri of broadenedCallbackUris) {
+        const client: OAuthClientInformationFull = {
+          client_id: `broad-csp-client-${redirectUri}`,
+          redirect_uris: [redirectUri],
+          grant_types: ['authorization_code'],
+          response_types: ['code'],
+          token_endpoint_auth_method: 'none',
+        };
+        const response = {
+          locals: { oauthConsentCsrfToken: 'admin_csrf_test' },
+          set: vi.fn(),
+          send: vi.fn(),
+        } as any;
+
+        await provider['renderConsentPage'](
+          client,
+          {
+            redirectUri,
+            codeChallenge: 'challenge',
+            scopes: [],
+          },
+          [],
+          [],
+          response,
+        );
+
+        expect(response.set, `Expected narrow form-action for ${redirectUri}`).toHaveBeenCalledWith(
+          'Content-Security-Policy',
+          "default-src 'none'; form-action 'self'; style-src 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none';",
+        );
+      }
+    });
+
     it.skipIf(process.platform === 'win32')(
       'maps a denied permission heal to an OAuth server_error instead of a bare 500',
       async () => {

@@ -686,7 +686,16 @@ function getValidatedCallbackFormActionTarget(
   // Non-loopback clients such as Antigravity (https://antigravity.google/oauth-callback)
   // require their exact registered HTTPS callback path in form-action so browsers allow
   // following the post-consent 302 redirect without opening the entire origin or HTTP.
-  if (requested.protocol !== 'https:') {
+  // Exclude wildcard hosts and root/trailing-slash paths because CSP treats `*` hosts
+  // as subdomain wildcards and treats paths ending in `/` as prefix matches.
+  if (
+    requested.protocol !== 'https:' ||
+    !requested.hostname ||
+    requested.hostname.includes('*') ||
+    requested.pathname === '/' ||
+    requested.pathname.endsWith('/') ||
+    /%2f$/iu.test(requested.pathname)
+  ) {
     return null;
   }
 

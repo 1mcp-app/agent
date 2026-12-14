@@ -29,9 +29,19 @@ head:
 
 Admin Console 是独立的访问面。其浏览器路由使用 Admin Session 登录流程和会话 cookie；MCP/API bearer token 不是 Admin Console 会话，Admin Session 也不是 MCP bearer token。
 
+## 受保护资源发现与令牌受众
+
+1MCP 在 `/.well-known/oauth-protected-resource/mcp` 提供符合 RFC 9728 的受保护资源元数据（若 `--external-url` 包含路径前缀，则位于 `/.well-known/oauth-protected-resource<basePath>/mcp`）。未认证的 `/mcp` 请求会返回 `WWW-Authenticate` 质询，其 `resource_metadata` 指向该端点，且元数据中的 `resource` 为 `<externalUrl>/mcp`。
+
+根路径元数据端点 `/.well-known/oauth-protected-resource`（以及带路径前缀外部 URL 对应的 `/.well-known/oauth-protected-resource<basePath>`）继续为 `/sse`、`/api/v1` 和旧版客户端保留。
+
+`/mcp` 端点同时接受受众为 `<externalUrl>/mcp` 或已配置根路径 `<externalUrl>/` 的访问令牌，以兼容既有授权；绑定到其他资源的令牌会被拒绝并返回 `401 Unauthorized`。
+
 ## 批准客户端访问
 
 批准 MCP 客户端之前，先运行 `1mcp admin create` 创建管理员。公开的 `/authorize` 端点会跳转到 `/admin/oauth/authorize`，该页面要求有效的管理员会话。若页面提示登录，请在链接打开的标签页中登录 `/admin`，再刷新授权页面。批准和拒绝请求都必须携带当前会话的 CSRF 令牌。禁用管理界面或未创建管理员时，无法通过浏览器批准访问；MCP 访问令牌不能代替管理员会话。
+
+浏览器同意页跳转同时支持回环回调（RFC 8252）以及已精确注册的非回环 `https:` 回调（例如 `https://antigravity.google/oauth-callback`）。同意页的 `Content-Security-Policy` `form-action` 指令仅允许 `'self'` 加上经过校验的回环源或精确注册的 HTTPS 回调路径；非回环 `http:` 回调、通配符主机、根路径（`/`）和末尾带斜杠的路径不会加入 `form-action`，避免浏览器策略被隐式放宽。
 
 本地 `1mcp auth login` 只有在验证所选本地运行时，并证明持有仅属主可读的凭据后，才能自动签发令牌。远程上下文需要显式提供令牌。详见 [auth 命令](/zh/commands/auth)。
 

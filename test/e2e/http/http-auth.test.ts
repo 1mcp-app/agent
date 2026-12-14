@@ -240,12 +240,10 @@ describe('HTTP Transport Authentication E2E', () => {
       }
     }
 
-    if (!serverReady) {
-      console.warn('Server may not be fully ready, continuing with limited testing');
-    }
+    expect(serverReady, 'Test HTTP server did not become ready').toBe(true);
 
-    // Step 1: Test well-known OAuth authorization server endpoint (only if server is ready)
-    if (serverReady) {
+    // Step 1: Test well-known OAuth authorization server endpoint
+    {
       try {
         const authServerResponse = await fetch(`${baseUrl}/.well-known/oauth-authorization-server`, {
           signal: AbortSignal.timeout(5000),
@@ -282,7 +280,7 @@ describe('HTTP Transport Authentication E2E', () => {
     }
 
     // Step 2: Test well-known OAuth protected resource endpoints (path-specific /mcp per RFC 9728 + root fallback)
-    if (serverReady) {
+    {
       const mcpProtectedResourceResponse = await fetch(`${baseUrl}/.well-known/oauth-protected-resource/mcp`, {
         signal: AbortSignal.timeout(5000),
       });
@@ -315,8 +313,8 @@ describe('HTTP Transport Authentication E2E', () => {
       expect(protectedResourceMetadata.scopes_supported).toEqual(expect.arrayContaining(['tag:echo', 'tag:test']));
     }
 
-    // Step 2.5: Test invalid OAuth well-known endpoints return 404 (only if server is ready)
-    if (serverReady) {
+    // Step 2.5: Test invalid OAuth well-known endpoints return 404
+    {
       const invalidPaths = [
         `${baseUrl}/.well-known/oauth-protected-resource/nonexistent`,
         `${baseUrl}/.well-known/oauth-authorization-server/mcp`,
@@ -354,8 +352,8 @@ describe('HTTP Transport Authentication E2E', () => {
       }
     }
 
-    // Step 3: Test WWW-Authenticate header on unauthorized access to protected endpoints (only if server is ready)
-    if (serverReady) {
+    // Step 3: Test WWW-Authenticate header on unauthorized access to protected endpoints
+    {
       try {
         const unauthorizedResponse = await fetch(`${baseUrl}/sse`, {
           headers: { Accept: 'text/event-stream' },

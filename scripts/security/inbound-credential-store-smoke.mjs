@@ -41,8 +41,11 @@ const verifier = randomBytes(32).toString('base64url');
 const challenge = createHash('sha256').update(verifier).digest('base64url');
 const externalUrl = 'https://synthetic.1mcp.invalid';
 const resource = new URL(externalUrl).href;
+const mcpResource = new URL('/mcp', externalUrl).href;
 const wrongAudienceTokenId = randomUUID();
 const wrongAudienceToken = AUTH_CONFIG.SERVER.TOKEN.ID_PREFIX + wrongAudienceTokenId;
+const mcpAudienceTokenId = randomUUID();
+const mcpAudienceToken = AUTH_CONFIG.SERVER.TOKEN.ID_PREFIX + mcpAudienceTokenId;
 const redirectUri = 'http://127.0.0.1:39999/callback';
 const scopes = ['tag:synthetic'];
 const env = { ...process.env };
@@ -225,9 +228,12 @@ try {
     code: storage.authCodeRepository.create(clientId, redirectUri, resource, scopes, 3600000, challenge),
     consent: storage.createAuthorizationRequest(clientId, redirectUri, challenge, secret, resource, scopes),
   };
-  storage.sessionRepository.createWithId(wrongAudienceTokenId, clientId, `${resource}mcp`, scopes, 3600000);
+  storage.sessionRepository.createWithId(wrongAudienceTokenId, clientId, `${resource}other`, scopes, 3600000);
   protectedIdentifiers.add(wrongAudienceTokenId);
   issuedSecrets.add(wrongAudienceToken);
+  storage.sessionRepository.createWithId(mcpAudienceTokenId, clientId, mcpResource, scopes, 3600000);
+  protectedIdentifiers.add(mcpAudienceTokenId);
+  issuedSecrets.add(mcpAudienceToken);
   for (const identifier of Object.values(ids)) {
     protectedIdentifiers.add(identifier);
     protectedIdentifiers.add(identifier.slice(identifier.indexOf('-') + 1));
@@ -332,11 +338,18 @@ try {
   });
   assert.equal(wrongAudience.status, 401, 'Executable accepted a native token issued for a different resource');
   assert.ok(
-    wrongAudience.headers.get('www-authenticate')?.includes('resource_metadata='),
-    'Wrong-audience challenge omitted resource discovery metadata',
+    wrongAudience.headers
+      .get('www-authenticate')
+      ?.includes(`resource_metadata="${externalUrl}/.well-known/oauth-protected-resource/mcp"`),
+    'Wrong-audience challenge omitted /mcp resource discovery metadata',
   );
   const wrongAudienceBody = await wrongAudience.text();
   assert.ok(!wrongAudienceBody.includes(wrongAudienceToken), 'Wrong-audience rejection exposed the synthetic token');
+  const mcpAudience = await fetch(`${origin}/mcp`, {
+    headers: { authorization: `Bearer ${mcpAudienceToken}` },
+    signal: AbortSignal.timeout(15000),
+  });
+  assert.ok(mcpAudience.status !== 401, 'Executable rejected a valid native token issued for the /mcp resource');
   const beforeReplay = await fetch(`${origin}/mcp`, {
     headers: { authorization: `Bearer ${issued.body.access_token}` },
     signal: AbortSignal.timeout(15000),
