@@ -1,4 +1,4 @@
-import { createHash, createHmac, randomBytes } from 'node:crypto';
+import { createHash, createHmac, hash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -99,7 +99,21 @@ describe('upstream native record persistence', () => {
     await target.withExclusiveLock('oauth-test', () => target.writeDataDurable('oauth-bound-', slot, value));
     expect(target.readData('oauth-bound-', slot)).toEqual(value);
     expect([...native.entries.values()].every((value) => Buffer.byteLength(value) <= 1800)).toBe(true);
+    // Pin the original native key layout and HMAC across chunk boundaries.
+    const sha256 = (text: string) => hash('sha256', text, 'hex');
+    const scope = sha256(JSON.stringify([fs.realpathSync(target.getStorageDir()), sha256(fs.realpathSync(base))]));
+    const record = 'a458eadb092c48df663db46a9300a3b539f624bb2a9bdcb16279e5eb2a34ddef';
+    const encoded = [...native.entries.values()].join('');
+    const { nonce, revision } = JSON.parse(Buffer.from(encoded, 'base64').toString('utf8')) as {
+      nonce: string;
+      revision: string;
+    };
+    const reference = JSON.parse(
+      fs.readFileSync(path.join(target.getStorageDir(), '.native-oauth', `${record}.ref`), 'utf8'),
+    );
+    expect(reference.digest).toBe(createHmac('sha256', Buffer.from(nonce, 'base64url')).update(encoded).digest('hex'));
     const key = [...native.entries.keys()][0];
+    expect(key).toBe(`https://oauth.1mcp.invalid/${scope}/${record}/${revision}/0`);
     native.entries.set(key, Buffer.from('wrong envelope').toString('base64'));
     expect(() => target.readData('oauth-bound-', slot)).toThrow(/incomplete/);
   });

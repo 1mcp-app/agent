@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
+import { createHash, createHmac, hash, randomBytes, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -40,11 +40,17 @@ export interface ProtectedRecordLayout {
   synchronousWrites?: boolean;
   manageExpiration?: boolean;
 }
-// Deterministic namespace fingerprints of non-secret identity metadata; never credential contents.
-// codeql[js/insufficient-password-hash]
-const namespaceDigest = (value: string) => createHash('sha256').update(value).digest('hex');
-const nativeDigest = (encoded: string, nonce: string) =>
-  createHmac('sha256', Buffer.from(nonce, 'base64url')).update(encoded).digest('hex');
+// Persistent identifiers for paths and record names, never credential contents.
+const namespaceDigest = (value: string) => hash('sha256', value, 'hex');
+
+// Authenticate the UTF-8 bytes of the base64 text, not the decoded envelope.
+// Only the nonce is decoded to recover the original random HMAC key.
+const encoder = new TextEncoder();
+function nativeDigest(encoded: string, nonce: string): string {
+  const key = Buffer.from(nonce, 'base64url');
+  return createHmac('sha256', key).update(encoder.encode(encoded)).digest('hex');
+}
+
 // Only explicit, confirmed export creates this journal beside an intentionally plaintext
 // destination. The checksum detects changed destinations after native chunks are deleted;
 // it is not a credential-protection mechanism and is removed after export cleanup.
