@@ -276,15 +276,17 @@ describe('test-and-validate workflow', () => {
     const lifecycle = YAML.parse(readRepoFile('.github/workflows/cooperative-runtime.yml')) as {
       jobs: Record<
         string,
-        { strategy?: { matrix: { runtime?: string[]; os?: string[] } }; needs?: string[]; if?: string }
+        {
+          strategy?: { matrix: { runtime?: string[]; os?: string[]; include: unknown[] } };
+          needs?: string[];
+          if?: string;
+        }
       >;
     };
-    expect(lifecycle.jobs['lifecycle-tests'].strategy?.matrix.runtime).toEqual(['Node', 'SEA']);
-    expect(lifecycle.jobs['lifecycle-tests'].strategy?.matrix.os).toEqual([
-      'ubuntu-latest',
-      'macos-latest',
-      'windows-latest',
-    ]);
+    const matrix = lifecycle.jobs['lifecycle-tests'].strategy?.matrix;
+    expect(matrix?.runtime).toEqual(['Node', 'SEA']);
+    expect(matrix?.os).toEqual(['ubuntu-latest', 'windows-latest']);
+    expect(matrix?.include).toContainEqual({ os: 'macos-latest', runtime: 'Node and SEA', binary: '1mcp' });
     expect(lifecycle.jobs.lifecycle.needs).toEqual(['lifecycle-tests']);
     expect(lifecycle.jobs.lifecycle.if).toBe('always()');
     expect(packageJson.scripts['ci:static']).toContain('pnpm lint');
