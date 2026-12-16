@@ -281,7 +281,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os:
+          - ubuntu-latest
+          - ${{ (inputs.checkout_ref || github.event_name == 'workflow_dispatch') && 'macos-latest' || 'macos-15-intel' }}
     permissions:
       contents: read
     steps:
