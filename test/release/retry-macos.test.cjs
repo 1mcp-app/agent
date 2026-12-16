@@ -3,9 +3,9 @@ const { test } = require('node:test');
 const { retryMacOS } = require('../../scripts/retry-macos.cjs');
 
 const targets = [
-  ['test-and-validate', 'test-legacy-upgrade (macos-latest)'],
-  ['cooperative-runtime', 'Lifecycle / macos-latest / Node and SEA'],
-  ['native-credentials', 'Native store / macos-latest / Node and SEA'],
+  ['test-and-validate', 'test-legacy-upgrade (macos-15-intel)'],
+  ['cooperative-runtime', 'Lifecycle / macos-15-intel / Node and SEA'],
+  ['native-credentials', 'Native store / macos-15-intel / Node and SEA'],
 ];
 
 async function simulate({
@@ -33,7 +33,15 @@ async function simulate({
     ['actions/runs/4/attempts/' + attempt + '/jobs?per_page=100']: {
       jobs: [
         { id: 1, name: 'Lifecycle / Node and SEA', conclusion: 'failure' },
-        { id: 2, name: target[1], labels: ['macos-latest'], conclusion: 'cancelled', runner_id: 0, steps: [], ...job },
+        {
+          id: 2,
+          name: target[1],
+          labels: ['macos-15-intel'],
+          conclusion: 'cancelled',
+          runner_id: 0,
+          steps: [],
+          ...job,
+        },
       ],
     },
     'check-runs/2/annotations': [{ message }],

@@ -32,7 +32,7 @@ jobs:
   lifecycle-tests:
     name: Lifecycle / ${{ matrix.os }} / ${{ matrix.runtime }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: ${{ matrix.os == 'macos-latest' && 50 || 25 }}
+    timeout-minutes: ${{ matrix.runtime == 'Node and SEA' && 50 || 25 }}
     strategy:
       fail-fast: false
       matrix:
@@ -42,7 +42,7 @@ jobs:
           - os: ubuntu-latest
             binary: 1mcp
           # Share one scarce macOS runner. Finish Node checks before SEA rewrites build/.
-          - os: macos-latest
+          - os: ${{ (inputs.checkout_ref || github.event_name == 'workflow_dispatch') && 'macos-latest' || 'macos-15-intel' }}
             runtime: Node and SEA
             binary: 1mcp
           - os: windows-latest

@@ -3,9 +3,9 @@ const { readFileSync } = require('node:fs');
 const { setTimeout: delay } = require('node:timers/promises');
 
 const targets = new Map([
-  ['.github/workflows/test-and-validate.yml', 'test-legacy-upgrade (macos-latest)'],
-  ['.github/workflows/cooperative-runtime.yml', 'Lifecycle / macos-latest / Node and SEA'],
-  ['.github/workflows/native-credentials.yml', 'Native store / macos-latest / Node and SEA'],
+  ['.github/workflows/test-and-validate.yml', 'test-legacy-upgrade (macos-15-intel)'],
+  ['.github/workflows/cooperative-runtime.yml', 'Lifecycle / macos-15-intel / Node and SEA'],
+  ['.github/workflows/native-credentials.yml', 'Native store / macos-15-intel / Node and SEA'],
 ]);
 
 async function retryMacOS(run, api, wait = delay) {
@@ -15,7 +15,7 @@ async function retryMacOS(run, api, wait = delay) {
   const { jobs } = api(runPath + '/attempts/' + run.run_attempt + '/jobs?per_page=100');
   const job = jobs.find((candidate) => candidate.name === target);
   if (job?.conclusion !== 'cancelled' || job.runner_id !== 0 || job.steps?.length !== 0) return;
-  if (!job.labels.includes('macos-latest')) return;
+  if (!job.labels.includes('macos-15-intel')) return;
 
   const annotations = api('check-runs/' + job.id + '/annotations');
   if (!annotations.some(({ message }) => message.includes('The job was not acquired by Runner of type hosted'))) return;
