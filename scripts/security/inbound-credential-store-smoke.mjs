@@ -349,12 +349,32 @@ try {
     headers: { authorization: `Bearer ${mcpAudienceToken}` },
     signal: AbortSignal.timeout(15000),
   });
-  assert.ok(mcpAudience.status !== 401, 'Executable rejected a valid native token issued for the /mcp resource');
+  const mcpAudienceBody = await mcpAudience.json();
+  assert.equal(
+    mcpAudience.status,
+    400,
+    'Executable did not pass a valid native /mcp token through auth to the MCP transport',
+  );
+  assert.equal(
+    mcpAudienceBody?.error?.message,
+    'Invalid params: sessionId is required',
+    'Valid native /mcp token returned an unexpected MCP transport error',
+  );
   const beforeReplay = await fetch(`${origin}/mcp`, {
     headers: { authorization: `Bearer ${issued.body.access_token}` },
     signal: AbortSignal.timeout(15000),
   });
-  assert.ok(beforeReplay.status !== 401, 'Executable rejected the valid family-bound native access token');
+  const beforeReplayBody = await beforeReplay.json();
+  assert.equal(
+    beforeReplay.status,
+    400,
+    'Executable did not pass the valid family-bound native access token through auth to the MCP transport',
+  );
+  assert.equal(
+    beforeReplayBody?.error?.message,
+    'Invalid params: sessionId is required',
+    'Valid family-bound native access token returned an unexpected MCP transport error',
+  );
   const refreshGrant = { grant_type: 'refresh_token', refresh_token: issued.body.refresh_token, resource };
   const concurrent = await Promise.all([tokenRequest(refreshGrant), tokenRequest(refreshGrant)]);
   assert.ok(
