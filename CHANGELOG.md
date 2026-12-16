@@ -5,6 +5,24 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.41.0] - 2026-12-16
+
+### 🚀 Features
+- Add opt-in Backend Sleep for static stdio servers by @xizhibei in [#741](https://github.com/1mcp-app/agent/pull/741)
+
+### 🐛 Bug Fixes
+- Avoid CodeQL location overflow in protected storage digests by @xizhibei in [#807](https://github.com/1mcp-app/agent/pull/807)
+- Recognize sleeping backends as available by @xizhibei in [#804](https://github.com/1mcp-app/agent/pull/804)
+- Start explicit authorization after anonymous initialization by @xizhibei in [#791](https://github.com/1mcp-app/agent/pull/791)
+- Retry a first-page listing when a backend is replaced by @aurath in [#782](https://github.com/1mcp-app/agent/pull/782)
+- Update vulnerable dependencies and harden release validation by @xizhibei in [#784](https://github.com/1mcp-app/agent/pull/784)
+
+### ⚙️ Miscellaneous Tasks
+- Use Intel macOS for routine checks and retry unassigned jobs by @xizhibei in [#808](https://github.com/1mcp-app/agent/pull/808)
+
+## New Contributors
+* @aurath made their first contribution in [#782](https://github.com/1mcp-app/agent/pull/782)
+
 ## [0.40.2] - 2026-11-23
 
 ### 🚀 Features
@@ -302,7 +320,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Clean up code formatting and import statements across multiple files by @xizhibei
 - Resolve server visibility per request by @xizhibei in [#409](https://github.com/1mcp-app/agent/pull/409)
 - Package Admin Console in Docker and binaries by @xizhibei in [#420](https://github.com/1mcp-app/agent/pull/420)
-- Replace system tar command with npm tar package in archive test by @Congee-wine in [#416](https://github.com/1mcp-app/agent/pull/416)
+- Replace system tar command with npm tar package in archive test by @winecongee in [#416](https://github.com/1mcp-app/agent/pull/416)
 
 ### 🚜 Refactor
 - Clean up imports and improve code formatting across test files by @xizhibei
@@ -324,7 +342,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * @iddictive made their first contribution in [#426](https://github.com/1mcp-app/agent/pull/426)
 * @RCrushMe made their first contribution
 * @Quentin-M made their first contribution in [#414](https://github.com/1mcp-app/agent/pull/414)
-* @Congee-wine made their first contribution in [#416](https://github.com/1mcp-app/agent/pull/416)
+* @winecongee made their first contribution in [#416](https://github.com/1mcp-app/agent/pull/416)
 * @adity982 made their first contribution in [#398](https://github.com/1mcp-app/agent/pull/398)
 
 ## [0.34.4] - 2026-07-21
@@ -1367,6 +1385,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * @xizhibei made their first contribution in [#1](https://github.com/1mcp-app/agent/pull/1)
 * @dependabot[bot] made their first contribution
 
+[0.41.0]: https://github.com/1mcp-app/agent/compare/v0.40.2..v0.41.0
 [0.40.2]: https://github.com/1mcp-app/agent/compare/v0.40.1..v0.40.2
 [0.40.1]: https://github.com/1mcp-app/agent/compare/v0.40.0..v0.40.1
 [0.40.0]: https://github.com/1mcp-app/agent/compare/v0.39.2..v0.40.0
