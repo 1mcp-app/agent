@@ -5,6 +5,8 @@ import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import YAML from 'yaml';
 
+const macOSRunner =
+  "${{ (inputs.checkout_ref || github.event_name == 'workflow_dispatch') && 'macos-latest' || 'macos-15-intel' }}";
 const BROWSER_TEST_SUFFIX = '.browser.e2e.test.ts';
 const PLAYWRIGHT_IMPORT = /(?:from\s+|require\(\s*|import\(\s*)['"](?:@playwright\/test|playwright(?:-core)?)['"]/;
 
@@ -246,6 +248,13 @@ export function checkSecurityPolicies(relFile: string, yamlContent: string): Pol
 }
 
 describe('test-and-validate workflow', () => {
+  it('uses Intel for routine macOS checks and Apple Silicon for manual and release runs', () => {
+    const ci = YAML.parse(readRepoFile('.github/workflows/test-and-validate.yml'));
+    const native = YAML.parse(readRepoFile('.github/workflows/native-credentials.yml'));
+    expect(ci.jobs['test-legacy-upgrade'].strategy.matrix.os).toEqual(['ubuntu-latest', macOSRunner]);
+    expect(native.jobs.native.strategy.matrix.include).toContainEqual({ os: macOSRunner, binary: '1mcp' });
+  });
+
   it('runs E2E independently and keeps test suites isolated', () => {
     const workflow = readRepoFile('.github/workflows/test-and-validate.yml');
     const packageJson = JSON.parse(readRepoFile('package.json')) as {
@@ -276,15 +285,17 @@ describe('test-and-validate workflow', () => {
     const lifecycle = YAML.parse(readRepoFile('.github/workflows/cooperative-runtime.yml')) as {
       jobs: Record<
         string,
-        { strategy?: { matrix: { runtime?: string[]; os?: string[] } }; needs?: string[]; if?: string }
+        {
+          strategy?: { matrix: { runtime?: string[]; os?: string[]; include: unknown[] } };
+          needs?: string[];
+          if?: string;
+        }
       >;
     };
-    expect(lifecycle.jobs['lifecycle-tests'].strategy?.matrix.runtime).toEqual(['Node', 'SEA']);
-    expect(lifecycle.jobs['lifecycle-tests'].strategy?.matrix.os).toEqual([
-      'ubuntu-latest',
-      'macos-latest',
-      'windows-latest',
-    ]);
+    const matrix = lifecycle.jobs['lifecycle-tests'].strategy?.matrix;
+    expect(matrix?.runtime).toEqual(['Node', 'SEA']);
+    expect(matrix?.os).toEqual(['ubuntu-latest', 'windows-latest']);
+    expect(matrix?.include).toContainEqual({ os: macOSRunner, runtime: 'Node and SEA', binary: '1mcp' });
     expect(lifecycle.jobs.lifecycle.needs).toEqual(['lifecycle-tests']);
     expect(lifecycle.jobs.lifecycle.if).toBe('always()');
     expect(packageJson.scripts['ci:static']).toContain('pnpm lint');
