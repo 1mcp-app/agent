@@ -297,6 +297,51 @@ describe('ExpressServer', () => {
       expect(mockApp.use).toHaveBeenCalledWith('/.well-known/1mcp', expect.any(Object));
     });
 
+    it('should advertise /mcp as OAuth resourceServerUrl while retaining root PRM fallback', async () => {
+      expressServer = new ExpressServer(mockServerManager);
+
+      const { mcpAuthRouter } = await import('@modelcontextprotocol/sdk/server/auth/router.js');
+      const { createScopeAuthMiddleware } = await import('./middlewares/scopeAuthMiddleware.js');
+
+      expect(mcpAuthRouter).toHaveBeenCalledWith(
+        expect.objectContaining({
+          issuerUrl: new URL('http://localhost:3050/'),
+          baseUrl: new URL('http://localhost:3050/'),
+          resourceServerUrl: new URL('http://localhost:3050/mcp'),
+        }),
+      );
+      expect(mockApp.use).toHaveBeenCalledWith('/.well-known/oauth-protected-resource', expect.any(Object));
+      expect(createScopeAuthMiddleware).toHaveBeenCalledWith(expect.any(Object), { resourcePath: '/mcp' });
+    });
+
+    it('should mount path-prefixed PRM fallback alongside the unsuffixed alias for path-bearing externalUrl', async () => {
+      mockConfigManager.getUrl.mockReturnValue('https://host.example/tenant');
+      mockConfigManager.get.mockImplementation((key: string) => {
+        if (key === 'trustProxy') return 'loopback';
+        if (key === 'auth') return { sessionStoragePath: '/tmp/sessions' };
+        if (key === 'features') return { enhancedSecurity: false, auth: false };
+        if (key === 'externalUrl') return 'https://host.example/tenant';
+        if (key === 'host') return 'localhost';
+        if (key === 'port') return 3050;
+        if (key === 'rateLimit') return { windowMs: 900000, max: 100 };
+        if (key === 'sessionPersistence') return { backgroundFlushSeconds: 30 };
+        return undefined;
+      });
+
+      expressServer = new ExpressServer(mockServerManager);
+
+      const { mcpAuthRouter } = await import('@modelcontextprotocol/sdk/server/auth/router.js');
+      expect(mcpAuthRouter).toHaveBeenCalledWith(
+        expect.objectContaining({
+          issuerUrl: new URL('https://host.example/tenant'),
+          baseUrl: new URL('https://host.example/tenant'),
+          resourceServerUrl: new URL('https://host.example/tenant/mcp'),
+        }),
+      );
+      expect(mockApp.use).toHaveBeenCalledWith('/.well-known/oauth-protected-resource/tenant', expect.any(Object));
+      expect(mockApp.use).toHaveBeenCalledWith('/.well-known/oauth-protected-resource', expect.any(Object));
+    });
+
     it('should mount admin routes by default when admin surfaces are not explicitly disabled', async () => {
       expressServer = new ExpressServer(mockServerManager);
 

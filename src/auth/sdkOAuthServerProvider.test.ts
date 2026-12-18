@@ -221,32 +221,124 @@ describe('SDKOAuthProvider', () => {
       );
     });
 
-    it('does not add non-loopback redirect origins to form-action', async () => {
-      const client: OAuthClientInformationFull = {
-        client_id: 'web-client',
-        redirect_uris: ['https://client.example/callback'],
-        grant_types: ['authorization_code'],
+    it('allows exact registered HTTPS callback path in form-action while rejecting non-loopback HTTP and unregistered URIs', async () => {
+      const httpsClient: OAuthClientInformationFull = {
+        client_id: 'antigravity-client',
+        redirect_uris: ['https://antigravity.google/oauth-callback'],
+        grant_types: ['authorization_code', 'refresh_token'],
         response_types: ['code'],
         token_endpoint_auth_method: 'none',
       };
-      const response = { locals: { oauthConsentCsrfToken: 'admin_csrf_test' }, set: vi.fn(), send: vi.fn() } as any;
+      const httpsResponse = {
+        locals: { oauthConsentCsrfToken: 'admin_csrf_test' },
+        set: vi.fn(),
+        send: vi.fn(),
+      } as any;
 
       await provider['renderConsentPage'](
-        client,
+        httpsClient,
         {
-          redirectUri: 'https://client.example/callback',
+          redirectUri: 'https://antigravity.google/oauth-callback',
           codeChallenge: 'challenge',
           scopes: [],
         },
         [],
         [],
-        response,
+        httpsResponse,
       );
 
-      expect(response.set).toHaveBeenCalledWith(
+      expect(httpsResponse.set).toHaveBeenCalledWith(
+        'Content-Security-Policy',
+        "default-src 'none'; form-action 'self' https://antigravity.google/oauth-callback; style-src 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none';",
+      );
+
+      const unregisteredResponse = {
+        locals: { oauthConsentCsrfToken: 'admin_csrf_test' },
+        set: vi.fn(),
+        send: vi.fn(),
+      } as any;
+      await provider['renderConsentPage'](
+        httpsClient,
+        {
+          redirectUri: 'https://antigravity.google/other-path',
+          codeChallenge: 'challenge',
+          scopes: [],
+        },
+        [],
+        [],
+        unregisteredResponse,
+      );
+      expect(unregisteredResponse.set).toHaveBeenCalledWith(
         'Content-Security-Policy',
         "default-src 'none'; form-action 'self'; style-src 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none';",
       );
+
+      const httpClient: OAuthClientInformationFull = {
+        client_id: 'insecure-web-client',
+        redirect_uris: ['http://client.example/callback'],
+        grant_types: ['authorization_code'],
+        response_types: ['code'],
+        token_endpoint_auth_method: 'none',
+      };
+      const httpResponse = { locals: { oauthConsentCsrfToken: 'admin_csrf_test' }, set: vi.fn(), send: vi.fn() } as any;
+      await provider['renderConsentPage'](
+        httpClient,
+        {
+          redirectUri: 'http://client.example/callback',
+          codeChallenge: 'challenge',
+          scopes: [],
+        },
+        [],
+        [],
+        httpResponse,
+      );
+      expect(httpResponse.set).toHaveBeenCalledWith(
+        'Content-Security-Policy',
+        "default-src 'none'; form-action 'self'; style-src 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none';",
+      );
+    });
+
+    it('excludes wildcard hosts, root paths, and trailing-slash HTTPS callbacks from consent form-action', async () => {
+      const broadenedCallbackUris = [
+        'https://*.example.test/oauth-callback',
+        'https://*/oauth-callback',
+        'https://client.example.test',
+        'https://client.example.test/',
+        'https://client.example.test/oauth/',
+        'https://client.example.test/oauth%2f',
+      ];
+
+      for (const redirectUri of broadenedCallbackUris) {
+        const client: OAuthClientInformationFull = {
+          client_id: `broad-csp-client-${redirectUri}`,
+          redirect_uris: [redirectUri],
+          grant_types: ['authorization_code'],
+          response_types: ['code'],
+          token_endpoint_auth_method: 'none',
+        };
+        const response = {
+          locals: { oauthConsentCsrfToken: 'admin_csrf_test' },
+          set: vi.fn(),
+          send: vi.fn(),
+        } as any;
+
+        await provider['renderConsentPage'](
+          client,
+          {
+            redirectUri,
+            codeChallenge: 'challenge',
+            scopes: [],
+          },
+          [],
+          [],
+          response,
+        );
+
+        expect(response.set, `Expected narrow form-action for ${redirectUri}`).toHaveBeenCalledWith(
+          'Content-Security-Policy',
+          "default-src 'none'; form-action 'self'; style-src 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none';",
+        );
+      }
     });
 
     it.skipIf(process.platform === 'win32')(

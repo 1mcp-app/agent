@@ -84,6 +84,53 @@ describe('native continuation authentication fence', () => {
     expect(await revalidateAuthInfo(auth)).toBe(true);
   });
 
+  it('admits /mcp and legacy root resources on /mcp middleware while rejecting other paths', async () => {
+    const baseUrl = AgentConfigManager.getInstance().getUrl();
+    const mcpResource = new URL('/mcp', baseUrl).href;
+    const middleware = createScopeAuthMiddleware(provider, { resourcePath: '/mcp' });
+
+    updateGrant({ resource: mcpResource });
+    const mcpReq = { headers: { authorization: `Bearer ${token}`, host: 'attacker.example' } } as unknown as Request;
+    const mcpRes = { locals: {}, status: vi.fn().mockReturnThis(), json: vi.fn(), set: vi.fn() } as unknown as Response;
+    const mcpNext = vi.fn();
+    await middleware(mcpReq, mcpRes, mcpNext);
+    expect(mcpNext).toHaveBeenCalledOnce();
+    expect(await revalidateAuthInfo(mcpRes.locals.auth)).toBe(true);
+
+    updateGrant({ resource: new URL(baseUrl).href });
+    const rootReq = { headers: { authorization: `Bearer ${token}` } } as unknown as Request;
+    const rootRes = {
+      locals: {},
+      status: vi.fn().mockReturnThis(),
+      json: vi.fn(),
+      set: vi.fn(),
+    } as unknown as Response;
+    const rootNext = vi.fn();
+    await middleware(rootReq, rootRes, rootNext);
+    expect(rootNext).toHaveBeenCalledOnce();
+    expect(await revalidateAuthInfo(rootRes.locals.auth)).toBe(true);
+    // Changing stored resource after admission must invalidate revalidation.
+    updateGrant({ resource: mcpResource });
+    expect(await revalidateAuthInfo(rootRes.locals.auth)).toBe(false);
+
+    updateGrant({ resource: new URL('/other', baseUrl).href });
+    const wrongReq = { headers: { authorization: `Bearer ${token}` } } as unknown as Request;
+    const wrongRes = {
+      locals: {},
+      status: vi.fn().mockReturnThis(),
+      json: vi.fn(),
+      set: vi.fn(),
+    } as unknown as Response;
+    const wrongNext = vi.fn();
+    await middleware(wrongReq, wrongRes, wrongNext);
+    expect(wrongNext).not.toHaveBeenCalled();
+    expect(wrongRes.status).toHaveBeenCalledWith(401);
+    expect(wrongRes.set).toHaveBeenCalledWith(
+      'WWW-Authenticate',
+      `Bearer error="invalid_token", resource_metadata="${new URL('/.well-known/oauth-protected-resource/mcp', baseUrl).href}"`,
+    );
+  });
+
   it.each(['', 'https://another-resource.example/', 'http://attacker.example/'])(
     'rejects a verified token with wrong or missing resource: %s',
     async (resource) => {

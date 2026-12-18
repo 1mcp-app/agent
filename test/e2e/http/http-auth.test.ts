@@ -240,12 +240,10 @@ describe('HTTP Transport Authentication E2E', () => {
       }
     }
 
-    if (!serverReady) {
-      console.warn('Server may not be fully ready, continuing with limited testing');
-    }
+    expect(serverReady, 'Test HTTP server did not become ready').toBe(true);
 
-    // Step 1: Test well-known OAuth authorization server endpoint (only if server is ready)
-    if (serverReady) {
+    // Step 1: Test well-known OAuth authorization server endpoint
+    {
       try {
         const authServerResponse = await fetch(`${baseUrl}/.well-known/oauth-authorization-server`, {
           signal: AbortSignal.timeout(5000),
@@ -281,84 +279,81 @@ describe('HTTP Transport Authentication E2E', () => {
       }
     }
 
-    // Step 2: Test well-known OAuth protected resource endpoint (only if server is ready)
-    if (serverReady) {
-      try {
-        const protectedResourceResponse = await fetch(`${baseUrl}/.well-known/oauth-protected-resource`, {
+    // Step 2: Test well-known OAuth protected resource endpoints (path-specific /mcp per RFC 9728 + root fallback)
+    {
+      const mcpProtectedResourceResponse = await fetch(`${baseUrl}/.well-known/oauth-protected-resource/mcp`, {
+        signal: AbortSignal.timeout(5000),
+      });
+      expect(mcpProtectedResourceResponse.status).toBe(200);
+      const mcpProtectedResourceMetadata = await mcpProtectedResourceResponse.json();
+      expect(mcpProtectedResourceMetadata).toHaveProperty('resource');
+      expect(mcpProtectedResourceMetadata).toHaveProperty('authorization_servers');
+      expect(mcpProtectedResourceMetadata).toHaveProperty('scopes_supported');
+      expect(mcpProtectedResourceMetadata.resource).toMatch(/http:\/\/(localhost|127\.0\.0\.1):\d+\/mcp$/);
+      expect(mcpProtectedResourceMetadata.authorization_servers).toEqual(
+        expect.arrayContaining([expect.stringMatching(/http:\/\/(localhost|127\.0\.0\.1):\d+\//)]),
+      );
+      expect(mcpProtectedResourceMetadata.scopes_supported).toEqual(expect.arrayContaining(['tag:echo', 'tag:test']));
+
+      const protectedResourceResponse = await fetch(`${baseUrl}/.well-known/oauth-protected-resource`, {
+        signal: AbortSignal.timeout(5000),
+      });
+      expect(protectedResourceResponse.status).toBe(200);
+      const protectedResourceMetadata = await protectedResourceResponse.json();
+      // Verify required OAuth protected resource metadata fields
+      expect(protectedResourceMetadata).toHaveProperty('resource');
+      expect(protectedResourceMetadata).toHaveProperty('authorization_servers');
+      expect(protectedResourceMetadata).toHaveProperty('scopes_supported');
+
+      // Verify specific values (allow both localhost and 127.0.0.1)
+      expect(protectedResourceMetadata.resource).toMatch(/http:\/\/(localhost|127\.0\.0\.1):\d+\//);
+      expect(protectedResourceMetadata.authorization_servers).toEqual(
+        expect.arrayContaining([expect.stringMatching(/http:\/\/(localhost|127\.0\.0\.1):\d+\//)]),
+      );
+      expect(protectedResourceMetadata.scopes_supported).toEqual(expect.arrayContaining(['tag:echo', 'tag:test']));
+    }
+
+    // Step 2.5: Test invalid OAuth well-known endpoints return 404
+    {
+      const invalidPaths = [
+        `${baseUrl}/.well-known/oauth-protected-resource/nonexistent`,
+        `${baseUrl}/.well-known/oauth-authorization-server/mcp`,
+      ];
+
+      for (const invalidPath of invalidPaths) {
+        // Test GET request returns 404
+        const getResponse = await fetch(invalidPath, {
           signal: AbortSignal.timeout(5000),
         });
-        if (protectedResourceResponse.ok) {
-          const protectedResourceMetadata = await protectedResourceResponse.json();
-          // Verify required OAuth protected resource metadata fields
-          expect(protectedResourceMetadata).toHaveProperty('resource');
-          expect(protectedResourceMetadata).toHaveProperty('authorization_servers');
-          expect(protectedResourceMetadata).toHaveProperty('scopes_supported');
+        expect(getResponse.status).toBe(404);
 
-          // Verify specific values (allow both localhost and 127.0.0.1)
-          expect(protectedResourceMetadata.resource).toMatch(/http:\/\/(localhost|127\.0\.0\.1):\d+\//);
-          expect(protectedResourceMetadata.authorization_servers).toEqual(
-            expect.arrayContaining([expect.stringMatching(/http:\/\/(localhost|127\.0\.0\.1):\d+\//)]),
-          );
-          expect(protectedResourceMetadata.scopes_supported).toEqual(expect.arrayContaining(['tag:echo', 'tag:test']));
-        } else {
-          console.warn(
-            'OAuth protected resource metadata endpoint not available, status:',
-            protectedResourceResponse.status,
-          );
-        }
-      } catch (error) {
-        console.warn(
-          'Could not test OAuth protected resource metadata:',
-          error instanceof Error ? error.message : String(error),
-        );
-      }
-    }
+        // Test OPTIONS request - SDK might handle this differently
+        const optionsResponse = await fetch(invalidPath, {
+          method: 'OPTIONS',
+          signal: AbortSignal.timeout(5000),
+        });
+        // OPTIONS may return 204 (No Content) for CORS preflight or 404, both are acceptable
+        expect([204, 404]).toContain(optionsResponse.status);
 
-    // Step 2.5: Test invalid OAuth well-known endpoints return 404 (only if server is ready)
-    if (serverReady) {
-      try {
-        const invalidPaths = [
-          `${baseUrl}/.well-known/oauth-protected-resource/mcp`,
-          `${baseUrl}/.well-known/oauth-authorization-server/mcp`,
-        ];
-
-        for (const invalidPath of invalidPaths) {
-          // Test GET request returns 404
-          const getResponse = await fetch(invalidPath, {
-            signal: AbortSignal.timeout(5000),
-          });
-          expect(getResponse.status).toBe(404);
-
-          // Test OPTIONS request - SDK might handle this differently
-          const optionsResponse = await fetch(invalidPath, {
-            method: 'OPTIONS',
-            signal: AbortSignal.timeout(5000),
-          });
-          // OPTIONS may return 204 (No Content) for CORS preflight or 404, both are acceptable
-          expect([204, 404]).toContain(optionsResponse.status);
-
-          // Only verify error response format for GET requests (when status is 404)
-          if (getResponse.status === 404) {
-            const responseText = await getResponse.text();
-            // Check if it's JSON or HTML
-            if (responseText.startsWith('{')) {
-              const errorData = JSON.parse(responseText);
-              expect(errorData).toMatchObject({
-                error: expect.any(String),
-              });
-            } else {
-              // If it's HTML (e.g., error page), just verify the status code
-              expect(responseText).toBeTruthy();
-            }
+        // Only verify error response format for GET requests (when status is 404)
+        if (getResponse.status === 404) {
+          const responseText = await getResponse.text();
+          // Check if it's JSON or HTML
+          if (responseText.startsWith('{')) {
+            const errorData = JSON.parse(responseText);
+            expect(errorData).toMatchObject({
+              error: expect.any(String),
+            });
+          } else {
+            // If it's HTML (e.g., error page), just verify the status code
+            expect(responseText).toBeTruthy();
           }
         }
-      } catch (error) {
-        console.warn('Could not test invalid OAuth paths:', error instanceof Error ? error.message : String(error));
       }
     }
 
-    // Step 3: Test WWW-Authenticate header on unauthorized access to protected endpoints (only if server is ready)
-    if (serverReady) {
+    // Step 3: Test WWW-Authenticate header on unauthorized access to protected endpoints
+    {
       try {
         const unauthorizedResponse = await fetch(`${baseUrl}/sse`, {
           headers: { Accept: 'text/event-stream' },

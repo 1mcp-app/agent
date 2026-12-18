@@ -29,9 +29,19 @@ This enables OAuth 2.1 bearer protection for MCP transport and API requests. It 
 
 The Admin Console is a separate surface. Its browser routes use the Admin Session sign-in flow and session cookie; an MCP/API bearer token is not an Admin Console session, and an Admin Session is not an MCP bearer token.
 
+## Protected Resource Discovery and Token Audience
+
+1MCP serves RFC 9728 Protected Resource Metadata at `/.well-known/oauth-protected-resource/mcp` (or `/.well-known/oauth-protected-resource<basePath>/mcp` when `--external-url` includes a path prefix). Unauthorized requests to `/mcp` return a `WWW-Authenticate` challenge whose `resource_metadata` URL points to that endpoint, and the metadata advertises the canonical `/mcp` endpoint URL as `resource` (for example, `https://example.com/mcp` or `https://example.com/tenant/mcp`, without duplicate slashes).
+
+The root metadata endpoint at `/.well-known/oauth-protected-resource` (plus `/.well-known/oauth-protected-resource<basePath>` for path-bearing external URLs) remains available for `/sse`, `/api/v1`, and legacy clients.
+
+On `/mcp`, 1MCP accepts access tokens issued for the exact `resource` advertised by the `/mcp` metadata or for the exact root `resource` advertised by root metadata (`new URL(<externalUrl>).href`). Tokens bound to any other resource fail with `401 Unauthorized`.
+
 ## Approving client access
 
 Create an administrator with `1mcp admin create` before approving MCP clients. The public `/authorize` endpoint redirects to `/admin/oauth/authorize`, where an active Admin Session is required. If prompted, sign in at `/admin` in the linked tab, then reload the consent page. Approval and denial require the session's CSRF token. Disabling Admin or leaving it without an account prevents browser approval; an MCP bearer token cannot substitute for an Admin Session.
+
+Browser consent redirects support registered loopback callbacks (RFC 8252) and exact-path registered non-loopback `https:` callbacks (for example, `https://antigravity.google/oauth-callback`). The consent page's `Content-Security-Policy` `form-action` directive allows `'self'` plus either the validated loopback origin or the exact registered non-loopback HTTPS callback path. For non-loopback callbacks, `http:` URLs, unregistered URIs, wildcard hosts, root paths (`/`), and trailing-slash paths are excluded from `form-action` so the browser policy never broadens beyond the registered callback path.
 
 Local `1mcp auth login` can issue a token automatically only after verifying the selected local runtime and proving possession of its owner-only credentials. Remote contexts require an explicit token. See [auth commands](/commands/auth).
 

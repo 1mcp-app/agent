@@ -78,6 +78,30 @@ export function revalidateAuthInfo(auth: AuthInfo | undefined): Promise<boolean>
   return revalidateLegacyRequestAuthInfo(auth);
 }
 
+export interface ScopeAuthMiddlewareOptions {
+  /**
+   * Optional endpoint path (for example `/mcp`) for RFC 9728 path-specific
+   * Protected Resource Metadata discovery and resource-audience validation.
+   */
+  resourcePath?: string;
+}
+
+function resolveResourceUrl(baseUrl: URL, resourcePath?: string): URL {
+  if (!resourcePath || resourcePath === '/') {
+    return new URL(baseUrl.href);
+  }
+  const normalizedBase = baseUrl.pathname.replace(/\/+$/, '');
+  const normalizedPath = resourcePath.startsWith('/') ? resourcePath : `/${resourcePath}`;
+  const resolved = new URL(baseUrl.href);
+  resolved.pathname = `${normalizedBase}${normalizedPath}`;
+  return resolved;
+}
+
+function buildResourceMetadataUrl(resourceUrl: URL): string {
+  const rsPath = resourceUrl.pathname && resourceUrl.pathname !== '/' ? resourceUrl.pathname : '';
+  return new URL(`/.well-known/oauth-protected-resource${rsPath}`, resourceUrl).href;
+}
+
 /**
  * Creates a scope validation middleware that uses the SDK's bearer auth middleware
  *
@@ -91,7 +115,10 @@ export function revalidateAuthInfo(auth: AuthInfo | undefined): Promise<boolean>
  * - If auth is also enabled, validates tokens and scopes
  * - If auth is disabled, allows all tags (useful for development/testing)
  */
-export function createScopeAuthMiddleware(oauthProvider?: SDKOAuthServerProvider) {
+export function createScopeAuthMiddleware(
+  oauthProvider?: SDKOAuthServerProvider,
+  options?: ScopeAuthMiddlewareOptions,
+) {
   const serverConfig = AgentConfigManager.getInstance();
 
   const scopeValidation = serverConfig.get('features').scopeValidation;
@@ -107,8 +134,10 @@ export function createScopeAuthMiddleware(oauthProvider?: SDKOAuthServerProvider
   const provider = oauthProvider || new SDKOAuthServerProvider();
 
   // Match the canonical resource advertised by mcpAuthRouter, never a request Host header.
-  const expectedResource = new URL(AgentConfigManager.getInstance().getUrl()).href;
-  const resourceMetadataUrl = `${AgentConfigManager.getInstance().getUrl()}/.well-known/oauth-protected-resource`;
+  const rootResourceUrl = new URL(AgentConfigManager.getInstance().getUrl());
+  const canonicalResourceUrl = resolveResourceUrl(rootResourceUrl, options?.resourcePath);
+  const allowedResources = new Set([canonicalResourceUrl.href, rootResourceUrl.href]);
+  const resourceMetadataUrl = buildResourceMetadataUrl(canonicalResourceUrl);
 
   // Create the SDK's bearer auth middleware
   const bearerAuthMiddleware = requireBearerAuth({
@@ -134,7 +163,8 @@ export function createScopeAuthMiddleware(oauthProvider?: SDKOAuthServerProvider
       }
 
       // The retained v1 middleware verifies the opaque token but has no audience option.
-      if (authInfo.resource?.href !== expectedResource) {
+      const admittedResource = authInfo.resource?.href;
+      if (!admittedResource || !allowedResources.has(admittedResource)) {
         res.set('WWW-Authenticate', `Bearer error="invalid_token", resource_metadata="${resourceMetadataUrl}"`);
         res.status(401).json({ error: 'invalid_token', error_description: 'Token was not issued for this resource' });
         return;
@@ -196,7 +226,7 @@ export function createScopeAuthMiddleware(oauthProvider?: SDKOAuthServerProvider
       const admittedExpires = authInfo.expiresAt;
       const revalidate = async () => {
         const current = await provider.verifyAccessToken(token);
-        if (current.resource?.href !== expectedResource) return false;
+        if (current.resource?.href !== admittedResource) return false;
         // The native provider exposes the session repository's millisecond expiry.
         return (
           typeof current.expiresAt === 'number' &&
@@ -215,7 +245,7 @@ export function createScopeAuthMiddleware(oauthProvider?: SDKOAuthServerProvider
       if (scopeValidation) requestTagGrants.set(res, grantedTags);
       bindAuthenticatedSessionRequest(req, {
         clientId: authContext.clientId,
-        resource: expectedResource,
+        resource: admittedResource,
         scopes: grantedScopes,
       });
 

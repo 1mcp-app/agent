@@ -16,6 +16,7 @@ import {
   MCP_SERVER_VERSION,
   RATE_LIMIT_CONFIG,
   STORAGE_SUBDIRS,
+  STREAMABLE_HTTP_ENDPOINT,
 } from '@src/constants.js';
 import { AsyncLoadingOrchestrator } from '@src/core/capabilities/asyncLoadingOrchestrator.js';
 import type { TrustedTemplateContext } from '@src/core/context/templateContextTrust.js';
@@ -423,6 +424,8 @@ export class ExpressServer {
 
     // Setup OAuth routes using SDK's mcpAuthRouter
     const issuerUrl = new URL(this.configManager.getUrl());
+    const mcpResourceUrl = new URL(issuerUrl.href);
+    mcpResourceUrl.pathname = `${issuerUrl.pathname.replace(/\/+$/, '')}${STREAMABLE_HTTP_ENDPOINT}`;
 
     const rateLimitConfig: CompatibleRateLimitOptions = {
       windowMs: this.configManager.get('rateLimit').windowMs,
@@ -439,12 +442,15 @@ export class ExpressServer {
     // Convert tags to supported scopes
     const scopesSupported = availableTags.map((tag: string) => `tag:${tag}`);
 
+    const resourceName = '1MCP Agent - Universal MCP Server Proxy';
+
     const authRouter = mcpAuthRouter({
       provider: this.oauthProvider,
       issuerUrl,
       baseUrl: issuerUrl,
+      resourceServerUrl: mcpResourceUrl,
       scopesSupported,
-      resourceName: '1MCP Agent - Universal MCP Server Proxy',
+      resourceName,
       authorizationOptions: {
         rateLimit: rateLimitConfig,
       },
@@ -457,6 +463,25 @@ export class ExpressServer {
       clientRegistrationOptions: {
         rateLimit: rateLimitConfig,
       },
+    });
+    // Retain root-level Protected Resource Metadata for /sse, /api/v1, and legacy clients
+    // while authRouter serves RFC 9728 path-specific metadata at /.well-known/oauth-protected-resource/mcp.
+    const rootProtectedResourceMetadata = {
+      resource: issuerUrl.href,
+      authorization_servers: [issuerUrl.href],
+      scopes_supported: scopesSupported,
+      resource_name: resourceName,
+    };
+    const rootProtectedResourceRouter = express.Router();
+    rootProtectedResourceRouter.use((req, res, next) => {
+      if (req.path !== '/') {
+        next();
+        return;
+      }
+      cors()(req, res, next);
+    });
+    rootProtectedResourceRouter.get('/', (_req, res) => {
+      res.status(200).json(rootProtectedResourceMetadata);
     });
     // Protocol callbacks remain public; human consent is mounted after Admin identity exists.
     const oauthFlow = createBackendOAuthAuthorizationFlow(this.oauthProvider, this.loadingManager);
@@ -547,6 +572,11 @@ export class ExpressServer {
     const oauthRoutes = createOAuthRoutes(this.oauthProvider, this.loadingManager, oauthFlow, consentGuard);
     this.app.use(createOperatorConsentRoutes(authRouter, oauthRoutes, consentGuard));
     this.app.use(authRouter);
+    const issuerResourcePath = issuerUrl.pathname.replace(/\/+$/, '');
+    if (issuerResourcePath) {
+      this.app.use(`/.well-known/oauth-protected-resource${issuerResourcePath}`, rootProtectedResourceRouter);
+    }
+    this.app.use('/.well-known/oauth-protected-resource', rootProtectedResourceRouter);
     this.app.use('/oauth', oauthRoutes);
     const adminRoutes = createAdminRoutes({
       adminEnabled,
@@ -580,6 +610,9 @@ export class ExpressServer {
 
     // Setup API routes (CLI-oriented fast endpoints, auth via scopeAuthMiddleware)
     const scopeAuthMiddleware = createScopeAuthMiddleware(this.oauthProvider);
+    const mcpScopeAuthMiddleware = createScopeAuthMiddleware(this.oauthProvider, {
+      resourcePath: STREAMABLE_HTTP_ENDPOINT,
+    });
     const apiRouter = createApiRoutes(this.serverManager, scopeAuthMiddleware);
     this.app.use('/api/v1', apiRouter);
 
@@ -594,7 +627,7 @@ export class ExpressServer {
     setupModernHttpRoutes(
       router,
       this.serverManager,
-      [tagsExtractor, scopeAuthMiddleware, availabilityMiddleware],
+      [tagsExtractor, mcpScopeAuthMiddleware, availabilityMiddleware],
       createModernInboundLegacyBridge,
       createModernHttpRequestPolicy(this.configManager),
       undefined,
@@ -605,7 +638,7 @@ export class ExpressServer {
       router,
       this.serverManager,
       this.streamableSessionRepository,
-      scopeAuthMiddleware,
+      mcpScopeAuthMiddleware,
       availabilityMiddleware,
       this.asyncOrchestrator,
       this.customTemplate,
