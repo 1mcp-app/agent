@@ -143,11 +143,34 @@ function matchesGlobPattern(text: string, pattern: string): boolean {
     return pattern === text;
   }
 
-  const source = pattern
-    .split('*')
-    .map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
-    .join('.*');
-  return new RegExp(`^${source}$`).test(text);
+  // Match the literal segments in order instead of building a regex, so a
+  // pattern with many wildcards cannot backtrack exponentially on a long
+  // non-matching key. Plain string operations also let * cover every
+  // character, including line terminators in inherited keys.
+  const segments = pattern.split('*');
+  const first = segments[0];
+  const last = segments[segments.length - 1];
+
+  let position = 0;
+  if (first) {
+    if (!text.startsWith(first)) return false;
+    position = first.length;
+  }
+
+  let endLimit = text.length;
+  if (last) {
+    if (!text.endsWith(last)) return false;
+    endLimit = text.length - last.length;
+  }
+
+  for (const segment of segments.slice(1, -1)) {
+    if (!segment) continue;
+    const index = text.indexOf(segment, position);
+    if (index === -1 || index + segment.length > endLimit) return false;
+    position = index + segment.length;
+  }
+
+  return position <= endLimit;
 }
 
 /**

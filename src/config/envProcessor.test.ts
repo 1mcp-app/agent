@@ -212,6 +212,31 @@ describe('EnvProcessor', () => {
       expect(result.sources.filtered).toContain('MY_API_TOKEN');
     });
 
+    it('applies deny-only prefix patterns to keys containing line terminators', () => {
+      const result = processEnvironment({
+        inheritParentEnv: true,
+        envFilter: ['!SECRET_*'],
+        runtimeEnv: { 'SECRET_LINE\nBREAK': 'secret', PUBLIC_VALUE: 'ok' },
+      });
+
+      expect(result.processedEnv).not.toHaveProperty('SECRET_LINE\nBREAK');
+      expect(result.processedEnv).toHaveProperty('PUBLIC_VALUE', 'ok');
+      expect(result.sources.filtered).toContain('SECRET_LINE\nBREAK');
+    });
+
+    it('handles multi-wildcard patterns with a nonmatching suffix', () => {
+      const longKey = 'A'.repeat(50);
+      const result = processEnvironment({
+        inheritParentEnv: true,
+        envFilter: ['!A*A*A*A*A*A*A*Z'],
+        runtimeEnv: { [longKey]: 'kept', AAAAAAAZ: 'filtered' },
+      });
+
+      expect(result.processedEnv).toHaveProperty(longKey, 'kept');
+      expect(result.processedEnv).not.toHaveProperty('AAAAAAAZ');
+      expect(result.sources.filtered).toContain('AAAAAAAZ');
+    });
+
     it('should handle custom environment variables', () => {
       process.env.EXTERNAL_API = 'https://api.example.com';
 
