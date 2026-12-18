@@ -198,6 +198,20 @@ describe('EnvProcessor', () => {
       expect(result.sources.filtered).toContain('SENSITIVE_DATA');
     });
 
+    it('applies deny patterns whose wildcard is not at the end', () => {
+      process.env.MY_API_TOKEN = 'secret';
+      process.env.MY_PUBLIC = 'ok';
+
+      const result = processEnvironment({
+        inheritParentEnv: true,
+        envFilter: ['MY_*', '!*_TOKEN'],
+      });
+
+      expect(result.processedEnv).not.toHaveProperty('MY_API_TOKEN');
+      expect(result.processedEnv).toHaveProperty('MY_PUBLIC', 'ok');
+      expect(result.sources.filtered).toContain('MY_API_TOKEN');
+    });
+
     it('should handle custom environment variables', () => {
       process.env.EXTERNAL_API = 'https://api.example.com';
 

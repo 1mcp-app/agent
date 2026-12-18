@@ -130,23 +130,24 @@ function matchesEnvPattern(key: string, patterns: string[]): boolean {
 }
 
 /**
- * Simple glob pattern matching for environment variable names
- * Supports * wildcard at the end of patterns
+ * Simple glob pattern matching for environment variable names.
+ * A * matches any run of characters wherever it appears, so a deny
+ * pattern such as !*_TOKEN excludes every variable ending in _TOKEN,
+ * not only ones starting with a fixed prefix.
  * @param text Text to match
- * @param pattern Pattern with optional * wildcard
+ * @param pattern Pattern with optional * wildcards
  * @returns true if text matches pattern
  */
 function matchesGlobPattern(text: string, pattern: string): boolean {
-  if (pattern === text) {
-    return true;
+  if (!pattern.includes('*')) {
+    return pattern === text;
   }
 
-  if (pattern.endsWith('*')) {
-    const prefix = pattern.slice(0, -1);
-    return text.startsWith(prefix);
-  }
-
-  return false;
+  const source = pattern
+    .split('*')
+    .map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+    .join('.*');
+  return new RegExp(`^${source}$`).test(text);
 }
 
 /**
