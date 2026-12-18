@@ -130,23 +130,47 @@ function matchesEnvPattern(key: string, patterns: string[]): boolean {
 }
 
 /**
- * Simple glob pattern matching for environment variable names
- * Supports * wildcard at the end of patterns
+ * Simple glob pattern matching for environment variable names.
+ * A * matches any run of characters wherever it appears, so a deny
+ * pattern such as !*_TOKEN excludes every variable ending in _TOKEN,
+ * not only ones starting with a fixed prefix.
  * @param text Text to match
- * @param pattern Pattern with optional * wildcard
+ * @param pattern Pattern with optional * wildcards
  * @returns true if text matches pattern
  */
 function matchesGlobPattern(text: string, pattern: string): boolean {
-  if (pattern === text) {
-    return true;
+  if (!pattern.includes('*')) {
+    return pattern === text;
   }
 
-  if (pattern.endsWith('*')) {
-    const prefix = pattern.slice(0, -1);
-    return text.startsWith(prefix);
+  // Match the literal segments in order instead of building a regex, so a
+  // pattern with many wildcards cannot backtrack exponentially on a long
+  // non-matching key. Plain string operations also let * cover every
+  // character, including line terminators in inherited keys.
+  const segments = pattern.split('*');
+  const first = segments[0];
+  const last = segments[segments.length - 1];
+
+  let position = 0;
+  if (first) {
+    if (!text.startsWith(first)) return false;
+    position = first.length;
   }
 
-  return false;
+  let endLimit = text.length;
+  if (last) {
+    if (!text.endsWith(last)) return false;
+    endLimit = text.length - last.length;
+  }
+
+  for (const segment of segments.slice(1, -1)) {
+    if (!segment) continue;
+    const index = text.indexOf(segment, position);
+    if (index === -1 || index + segment.length > endLimit) return false;
+    position = index + segment.length;
+  }
+
+  return position <= endLimit;
 }
 
 /**
