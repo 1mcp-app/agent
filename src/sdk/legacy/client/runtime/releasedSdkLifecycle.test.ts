@@ -167,7 +167,8 @@ process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: 0, result: { platform:
     transport.onclose = close;
     try {
       await transport.start();
-      await vi.waitFor(() => expect(message).toHaveBeenCalledOnce());
+      // A cold Node process must also import the SDK before sending its first message.
+      await vi.waitFor(() => expect(message).toHaveBeenCalledOnce(), { timeout: 10_000 });
       if (process.platform === 'win32') expect(message.mock.calls[0][0].result.root).toBe(environment.SYSTEMROOT);
       await transport.close();
       expect(close).toHaveBeenCalledOnce();

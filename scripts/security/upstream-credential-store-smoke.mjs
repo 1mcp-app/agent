@@ -101,7 +101,11 @@ async function migrate() {
     '--host',
     '127.0.0.1',
   ]);
-  assert.ok(started.status === 0, 'Synthetic runtime startup failed');
+  // Report the process outcome without exposing credential-bearing output.
+  assert.ok(
+    started.status === 0,
+    `Synthetic runtime startup failed (status=${started.status}, signal=${started.signal}, error=${started.error?.code ?? 'none'})`,
+  );
   const stopped = run(['serve', '--stop']);
   assert.ok(stopped.status === 0, 'Synthetic runtime stop failed');
   running = false;
