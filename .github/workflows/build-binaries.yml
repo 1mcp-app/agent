@@ -115,6 +115,7 @@ jobs:
       - name: Setup Node.js and pnpm
         uses: ./.github/actions/setup-node-pnpm
         with:
+          build-sea: 'true'
           cache-deps: 'false'
 
       - name: Build and create SEA binary
