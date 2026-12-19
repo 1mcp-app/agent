@@ -24,6 +24,7 @@ export const SCHEMA_LIMITS = Object.freeze({
   heapMb: 128,
   stackMb: 4,
   shutdownMs: 5000,
+  readyMs: 15000,
 });
 export type SchemaFailureCode =
   | 'schema_invalid'
