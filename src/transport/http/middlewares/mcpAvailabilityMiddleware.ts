@@ -196,7 +196,9 @@ export function createMcpAvailabilityMiddleware(
       }
 
       // Calculate availability metrics
-      const hasPartialAvailability = availableServers.length > 0;
+      // A server that is still loading is not yet failed; treat it as partially available
+      // so that a single failed backend does not block new sessions while others are starting.
+      const hasPartialAvailability = availableServers.length > 0 || loadingServers.length > 0;
       const allServersReady = relevantServers.length > 0 && availableServers.length === relevantServers.length;
 
       // Add availability info to request

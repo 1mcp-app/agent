@@ -215,6 +215,48 @@ describe('McpAvailabilityMiddleware - Tag Filtering', () => {
     expect(next).toHaveBeenCalled();
   });
 
+  it('should allow new sessions when one backend has failed but others are still loading', () => {
+    // Reproduces GitHub issue #798: a single terminal-failed backend must not cause a 503
+    // while the remaining backends are still initializing (Loading/Pending state).
+    const serverStates = new Map<string, ServerLoadingInfo>([
+      ['figma', { name: 'figma', state: LoadingState.Failed, retryCount: 3 }],
+      ['server1', { name: 'server1', state: LoadingState.Loading, retryCount: 0 }],
+      ['server2', { name: 'server2', state: LoadingState.Loading, retryCount: 0 }],
+      ['server3', { name: 'server3', state: LoadingState.Pending, retryCount: 0 }],
+      ['server4', { name: 'server4', state: LoadingState.Pending, retryCount: 0 }],
+    ]);
+
+    const transportConfig: Record<string, MCPServerParams> = {
+      figma: { type: 'sse', url: 'https://mcp.figma.com/mcp' },
+      server1: { type: 'stdio', command: 'test1' },
+      server2: { type: 'stdio', command: 'test2' },
+      server3: { type: 'stdio', command: 'test3' },
+      server4: { type: 'stdio', command: 'test4' },
+    };
+
+    vi.mocked(mockStateTracker!.getAllServerStates).mockReturnValue(serverStates);
+    vi.mocked(mockStateTracker!.getServerState).mockImplementation(
+      (name: string) => serverStates.get(name) || undefined,
+    );
+    vi.mocked(mockConfigManager!.getTransportConfig).mockReturnValue(transportConfig);
+    vi.mocked(getValidatedTags).mockReturnValue([]); // no tag filter on the request
+
+    const middleware = createMcpAvailabilityMiddleware(mockLoadingManager as McpLoadingManager, {
+      allowPartialAvailability: true,
+    });
+    middleware(req as McpRequest, res as Response, next);
+
+    // The middleware must not block the session with a 503
+    expect(res.status).not.toHaveBeenCalledWith(503);
+    expect(next).toHaveBeenCalled();
+
+    // The availability info should accurately reflect the state
+    expect(req.mcpAvailability?.availableServers).toEqual([]);
+    expect(req.mcpAvailability?.unavailableServers).toEqual(['figma']);
+    expect(req.mcpAvailability?.loadingServers).toEqual(['server1', 'server2', 'server3', 'server4']);
+    expect(req.mcpAvailability?.hasPartialAvailability).toBe(true);
+  });
+
   it('should include all servers when no tags are requested', () => {
     // Setup server states
     const serverStates = new Map<string, ServerLoadingInfo>([
