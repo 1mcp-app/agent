@@ -321,7 +321,10 @@ jobs:
           const records = require('./scripts/release-artifacts.cjs').loadArtifacts('summary-evidence', {
             sha: process.env.RELEASE_SHA, version: summary.version, npmTag: summary.channel,
           });
-          if (summary.publicationStatus !== 'success' || summary.artifacts.length !== records.length) {
+          if (summary.publicationPhase !== 'promote' || summary.publicationStatus !== 'success') {
+            throw new Error('Missing successful promotion evidence, retaining Actions artifacts');
+          }
+          if (summary.artifacts.length !== records.length) {
             throw new Error('Incomplete release evidence, retaining Actions artifacts');
           }
           NODE

@@ -39,15 +39,31 @@ describe('release-pipeline workflow', () => {
     expect(validation.env.RELEASE_SHA).toBe('${{ needs.candidate.outputs.release_sha }}');
     const script = validation.run.match(/^node <<'NODE'\n([\s\S]+)\nNODE\s*$/)[1];
     const sha = 'a'.repeat(40);
-    const validate = (gates: unknown) =>
+    const checks = Object.fromEntries(
+      releaseChecks.REQUIRED_CHECKS.map((name: string) => [name, { result: 'success' }]),
+    );
+    const gates = { sha, ci: 'success', schemaVersion: 1, checks };
+    const validate = (gateRecord: unknown, overrides = {}) =>
       runInNewContext(script, {
         process: { env: { RELEASE_SHA: sha } },
         require: (name: string) => {
-          if (name === './release-summary.json') return { gates };
+          if (name === './release-summary.json')
+            return {
+              gates: gateRecord,
+              publicationPhase: 'promote',
+              publicationStatus: 'success',
+              artifacts: [{}],
+              ...overrides,
+            };
+          if (name === './scripts/release-artifacts.cjs') return { loadArtifacts: () => [{}] };
           if (name === './scripts/release-checks.cjs') return releaseChecks;
           throw new Error('unexpected module');
         },
       });
+    expect(() => validate(gates)).not.toThrow();
+    expect(() => validate(gates, { publicationPhase: 'versions' })).toThrow('promotion evidence');
+    expect(() => validate(gates, { publicationStatus: 'partial-or-failed' })).toThrow('promotion evidence');
+    expect(() => validate(gates, { artifacts: [] })).toThrow('Incomplete release evidence');
     expect(() => validate(null)).toThrow('Release check identity');
     expect(() => validate({ sha: 'b'.repeat(40), ci: 'success' })).toThrow('Release check identity');
   });

@@ -660,6 +660,7 @@ test('promotion evidence supersedes version evidence even before any alias moves
       { phase: 'versions', publications: { npm: { status: 'verified' } }, aliases: {}, status: 'success' },
     ],
   });
+  assert.equal(summary.publicationPhase, 'promote');
   assert.equal(summary.publicationStatus, 'partial-or-failed');
   assert.equal(summary.error, 'readback unavailable before alias movement');
   assert.deepEqual(summary.aliases, {});
