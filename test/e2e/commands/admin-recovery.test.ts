@@ -168,12 +168,18 @@ describe('built CLI Admin recovery', () => {
         fs.readdirSync(path.join(scope, 'admin')).find((file) => file.startsWith('admin-state-'))!,
       );
       const before = fs.readFileSync(statePath, 'utf8');
-      for (const mode of ['cancel', 'mismatch', 'reuse', 'success']) {
+      const outcomes = [
+        { mode: 'cancel', exitCode: 2 },
+        { mode: 'mismatch', exitCode: 2 },
+        { mode: 'reuse', exitCode: 1 },
+        { mode: 'success', exitCode: 0 },
+      ];
+      for (const { mode, exitCode } of outcomes) {
         const terminal = await runTerminal(mode);
         expect(terminal.prompts).toBe(2);
         expect(terminal.output).not.toContain(newPassword);
         expect(terminal.output).not.toContain(oldPassword);
-        expect(terminal.exitCode === 0).toBe(mode === 'success');
+        expect(terminal.exitCode).toBe(exitCode);
         expect(fs.readFileSync(statePath, 'utf8') !== before).toBe(mode === 'success');
       }
       const second = await startRuntime();

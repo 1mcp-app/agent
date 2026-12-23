@@ -12,6 +12,12 @@ import { promisify } from 'node:util';
 
 import { z } from 'zod';
 
+import {
+  secureWindowsAdminRecoveryReplacement,
+  verifyWindowsAdminRecoveryReplacement,
+  verifyWindowsAdminRecoveryState,
+} from './adminRecoveryFileSystem.js';
+
 const scrypt = promisify(scryptCallback);
 
 const ADMIN_STATE_DIR = 'admin';
@@ -294,8 +300,42 @@ export class AdminIdentityService {
     });
   }
 
+  /** Read-only preflight, also repeated immediately before recovery publication. */
+  async verifyRecoveryStateAccess(): Promise<void> {
+    let info: fs.Stats;
+    try {
+      info = fs.lstatSync(this.stateFilePath());
+    } catch (error) {
+      if ((error as { code?: string }).code === 'ENOENT') {
+        throw new AdminIdentityError(
+          'admin_account_not_found',
+          'Existing Admin state is missing. Check the selected configuration directory.',
+        );
+      }
+      throw new AdminIdentityError(
+        'admin_state_unreadable',
+        'Admin state is unreadable. Check the selected configuration directory and permissions.',
+      );
+    }
+    if (!info.isFile() || info.isSymbolicLink()) {
+      throw new AdminIdentityError('admin_state_unreadable', 'Admin recovery requires an existing regular state file.');
+    }
+    if (process.platform === 'win32') {
+      await verifyWindowsAdminRecoveryState(this.stateFilePath());
+      return;
+    }
+    const uid = process.geteuid?.();
+    if (uid === undefined || info.uid !== uid) {
+      throw new AdminIdentityError(
+        'admin_state_owner_mismatch',
+        'Run password recovery as the Admin state file owner (the runtime service user) to preserve service access.',
+      );
+    }
+  }
+
   /** The caller must hold exclusive offline Runtime Scope and Admin writer ownership. */
   async resetPasswordForRecovery(username: string, password: string): Promise<AdminAccount> {
+    await this.verifyRecoveryStateAccess();
     const state = this.readState();
     const accountSchema = z.object({
       id: z.string().min(1),
@@ -353,25 +393,24 @@ export class AdminIdentityService {
         'Admin Account is disabled; password recovery cannot re-enable it',
       );
     }
-    if (process.platform !== 'win32') {
-      const uid = process.geteuid?.();
-      if (uid === undefined || fs.statSync(this.stateFilePath()).uid !== uid) {
-        throw new AdminIdentityError(
-          'admin_state_owner_mismatch',
-          'Run password recovery as the Admin state file owner (the runtime service user) to preserve service access.',
-        );
-      }
-    }
     if (await this.verifyPassword(password, account.passwordHash)) {
       throw new AdminIdentityError(
         'admin_password_reused',
         'Choose a new Admin password that differs from the current password. Credentials and sessions were not changed.',
       );
     }
-    return this.changePassword(account.id, password);
+    return this.changePasswordWithWriter(account.id, password, (nextState) => this.writeRecoveryState(nextState));
   }
 
   async changePassword(accountId: string, password: string): Promise<AdminAccount> {
+    return this.changePasswordWithWriter(accountId, password, (state) => this.writeState(state));
+  }
+
+  private async changePasswordWithWriter(
+    accountId: string,
+    password: string,
+    writeState: (state: AdminState) => void | Promise<void>,
+  ): Promise<AdminAccount> {
     const state = this.readState();
     const account = this.requireAccount(state, accountId);
     const passwordHash = await this.hashPassword(password);
@@ -383,7 +422,7 @@ export class AdminIdentityService {
       updatedAt: this.now().toISOString(),
     };
 
-    this.writeState({
+    await writeState({
       ...latestState,
       accounts: latestState.accounts.map((candidate) => (candidate.id === account.id ? updatedAccount : candidate)),
       sessions: this.revokeSessionsForAccount(latestState.sessions, account.id),
@@ -501,8 +540,28 @@ export class AdminIdentityService {
     return parsed;
   }
 
+  private async writeRecoveryState(state: AdminState): Promise<void> {
+    const filePath = this.stateFilePath();
+    const tempPath = `${filePath}.${randomUUID()}.recovery.tmp`;
+    let fd: number | undefined;
+    try {
+      fd = fs.openSync(tempPath, 'wx', 0o600);
+      // The unpublished entry must preserve verified Windows access before secrets are written.
+      await secureWindowsAdminRecoveryReplacement(filePath, tempPath);
+      fs.writeFileSync(fd, JSON.stringify(state, null, 2), { encoding: 'utf8', mode: 0o600 });
+      fs.closeSync(fd);
+      fd = undefined;
+      await this.verifyRecoveryStateAccess();
+      await verifyWindowsAdminRecoveryReplacement(filePath, tempPath);
+      fs.renameSync(tempPath, filePath);
+    } finally {
+      if (fd !== undefined) fs.closeSync(fd);
+      fs.rmSync(tempPath, { force: true });
+    }
+  }
+
   private writeState(state: AdminState): void {
-    fs.mkdirSync(this.storageDir, { recursive: true });
+    fs.mkdirSync(this.storageDir, { recursive: true, mode: 0o700 });
     const filePath = this.stateFilePath();
     const tempPath = `${filePath}.${process.pid}.tmp`;
     fs.writeFileSync(tempPath, JSON.stringify(state, null, 2), { encoding: 'utf8', mode: 0o600 });

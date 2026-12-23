@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+import * as recoveryFileSystem from '@src/domains/admin/adminRecoveryFileSystem.js';
 import ConfigContext from '@src/config/configContext.js';
 import { RuntimeIdentityService } from '@src/core/runtime/runtimeIdentityService.js';
 import { getPidFilePath } from '@src/core/server/pidFileManager.js';
@@ -30,6 +31,9 @@ describe('offline Admin password recovery', () => {
     await service.bootstrapFirstAdmin({ username: 'operator', password: oldPassword });
     statePath = path.join(scope, 'admin', fs.readdirSync(path.join(scope, 'admin'))[0]);
     stdout = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+    vi.spyOn(recoveryFileSystem, 'verifyWindowsAdminRecoveryState').mockResolvedValue();
+    vi.spyOn(recoveryFileSystem, 'secureWindowsAdminRecoveryReplacement').mockResolvedValue();
+    vi.spyOn(recoveryFileSystem, 'verifyWindowsAdminRecoveryReplacement').mockResolvedValue();
   });
   afterEach(() => {
     vi.restoreAllMocks();
@@ -160,17 +164,75 @@ describe('offline Admin password recovery', () => {
     'refuses recovery as a different file owner before replacing service state',
     async () => {
       const before = fs.readFileSync(statePath, 'utf8');
-      const statSync = fs.statSync.bind(fs);
-      vi.spyOn(fs, 'statSync').mockImplementation(((file: fs.PathLike) => {
+      const entriesBefore = fs.readdirSync(scope).sort();
+      const statSync = fs.lstatSync.bind(fs);
+      vi.spyOn(fs, 'lstatSync').mockImplementation(((file: fs.PathLike) => {
         const stat = statSync(file);
         if (String(file) === statePath) Object.defineProperty(stat, 'uid', { value: (process.geteuid?.() ?? 0) + 1 });
         return stat;
-      }) as typeof fs.statSync);
+      }) as typeof fs.lstatSync);
       await expect(reset()).rejects.toMatchObject({ code: 'admin_state_owner_mismatch' });
       expect(fs.readFileSync(statePath, 'utf8')).toBe(before);
+      expect(fs.readdirSync(scope).sort()).toEqual(entriesBefore);
       expect(fs.existsSync(path.join(scope, 'runtime.owner'))).toBe(false);
     },
   );
+
+  it.skipIf(process.platform === 'win32')(
+    'rechecks the state owner before committing and removes the replacement on refusal',
+    async () => {
+      const before = fs.readFileSync(statePath, 'utf8');
+      let ownerChanged = false;
+      const lstatSync = fs.lstatSync.bind(fs);
+      vi.spyOn(fs, 'lstatSync').mockImplementation(((file: fs.PathLike) => {
+        const stat = lstatSync(file);
+        if (ownerChanged && String(file) === statePath)
+          Object.defineProperty(stat, 'uid', { value: (process.geteuid?.() ?? 0) + 1 });
+        return stat;
+      }) as typeof fs.lstatSync);
+      vi.mocked(recoveryFileSystem.secureWindowsAdminRecoveryReplacement).mockImplementationOnce(async () => {
+        ownerChanged = true;
+      });
+      await expect(reset()).rejects.toMatchObject({ code: 'admin_state_owner_mismatch' });
+      expect(fs.readFileSync(statePath, 'utf8')).toBe(before);
+      expect(fs.readdirSync(path.join(scope, 'admin'))).toEqual([path.basename(statePath)]);
+    },
+  );
+
+  it('does not claim the Windows runtime when ACL inspection fails', async () => {
+    const original = process.platform;
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+    const before = fs.readFileSync(statePath, 'utf8');
+    const entriesBefore = fs.readdirSync(scope).sort();
+    vi.mocked(recoveryFileSystem.verifyWindowsAdminRecoveryState).mockRejectedValueOnce(
+      new recoveryFileSystem.AdminRecoveryPermissionsError(),
+    );
+    try {
+      await expect(reset()).rejects.toMatchObject({ code: 'admin_state_permissions_unverifiable' });
+      expect(fs.readFileSync(statePath, 'utf8')).toBe(before);
+      expect(fs.readdirSync(scope).sort()).toEqual(entriesBefore);
+    } finally {
+      Object.defineProperty(process, 'platform', { value: original, configurable: true });
+    }
+  });
+
+  it.each(['prepare', 'verify'])('preserves Windows state if replacement ACL %s fails', async (stage) => {
+    const original = process.platform;
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+    const before = fs.readFileSync(statePath, 'utf8');
+    const probe =
+      stage === 'prepare'
+        ? recoveryFileSystem.secureWindowsAdminRecoveryReplacement
+        : recoveryFileSystem.verifyWindowsAdminRecoveryReplacement;
+    vi.mocked(probe).mockRejectedValueOnce(new recoveryFileSystem.AdminRecoveryPermissionsError());
+    try {
+      await expect(reset()).rejects.toMatchObject({ code: 'admin_state_permissions_unverifiable' });
+      expect(fs.readFileSync(statePath, 'utf8')).toBe(before);
+      expect(fs.readdirSync(path.join(scope, 'admin'))).toEqual([path.basename(statePath)]);
+    } finally {
+      Object.defineProperty(process, 'platform', { value: original, configurable: true });
+    }
+  });
 
   it('refuses disabled accounts and corrupt state without exposing contents', async () => {
     const account = (await service.login({ username: 'operator', password: oldPassword })).account;
@@ -239,6 +301,11 @@ describe('offline Admin password recovery', () => {
   });
 
   it('resets without Linux flock on Windows and releases ownership', async () => {
+    vi.mocked(recoveryFileSystem.secureWindowsAdminRecoveryReplacement).mockImplementationOnce(
+      async (_source, replacement) => {
+        expect(fs.statSync(replacement).size).toBe(0);
+      },
+    );
     const original = process.platform;
     Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
     try {

@@ -6,6 +6,7 @@ import { readBackgroundSupervisorState } from '@src/core/server/backgroundRuntim
 import { getPidFilePath, isProcessAlive, readPidFile } from '@src/core/server/pidFileManager.js';
 import { claimRuntimeScope, getRuntimeScopeOwnershipPath } from '@src/core/server/runtimeScopeOwnership.js';
 import { AdminIdentityError, AdminIdentityService } from '@src/domains/admin/adminIdentityService.js';
+import { AdminRecoveryPermissionsError } from '@src/domains/admin/adminRecoveryFileSystem.js';
 import { tryAcquireRuntimeScopeAdminLock } from '@src/domains/admin/runtimeScopeAdminLock.js';
 import type { GlobalOptions } from '@src/globalOptions.js';
 
@@ -68,6 +69,8 @@ export async function adminResetPasswordCommand(
   }
   const { runtimeScope } = resolveServeConfigPaths(options);
   const runtimeScopeId = new RuntimeIdentityService({ storageDir: runtimeScope }).getExistingRuntimeScopeId();
+  const service = new AdminIdentityService({ runtimeScopeId, storageDir: runtimeScope });
+  await service.verifyRecoveryStateAccess();
   // Refuse existing metadata before acquiring a normal, crash-reclaimable claim.
   // Atomic directory publication also protects Windows/macOS without flock.
   let ownership: ReturnType<typeof claimRuntimeScope>;
@@ -100,11 +103,10 @@ export async function adminResetPasswordCommand(
           'Passwords do not match; credentials were not changed',
         );
       }
-      const service = new AdminIdentityService({ runtimeScopeId, storageDir: runtimeScope });
       try {
         await service.resetPasswordForRecovery(username, password);
       } catch (error) {
-        if (error instanceof AdminIdentityError) throw error;
+        if (error instanceof AdminIdentityError || error instanceof AdminRecoveryPermissionsError) throw error;
         // Never include state parsing errors: they can contain persisted secrets.
         throw new AdminCommandError(
           'admin_state_unreadable',

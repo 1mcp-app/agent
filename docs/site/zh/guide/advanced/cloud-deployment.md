@@ -107,7 +107,7 @@ ONE_MCP_ADMIN_PASSWORD='use-a-long-random-password' \
 
 ### Windows PowerShell
 
-将下方服务名、目录、账户和目标名替换为服务实际配置的值。PowerShell 需要具有安装所需的文件系统及服务权限。如果运行时由计划任务启动，请先禁用该任务，恢复后再重新启用。
+将下方服务名、目录、账户和目标名替换为服务实际配置的值。请以预期的服务用户运行 PowerShell，并具有安装所需的文件系统及服务权限。恢复会在发布前保留并验证替换文件的所有者和 DACL。如果无法读取、保留或验证所有者或 ACL，恢复会拒绝替换状态，不会扩大权限，也不要求修改现有目录的 ACL。如果运行时由计划任务启动，请先禁用该任务，恢复后再重新启用。
 
 ```powershell
 # 查看服务启动命令；同时检查服务的环境或包装程序配置。
@@ -131,7 +131,7 @@ Start-Service -Name 'OneMCP'
 
 损坏的 Admin 写入锁需要单独离线修复。请先停止使用该目录的所有运行时、监督进程及恢复 CLI，禁用其自动启动，并使用同版本的状态命令确认选定作用域已停止。同时检查服务管理器和进程列表。如果无法确认所有写入者均已停止，请勿移动任何锁。
 
-确认所有写入者已停止后，在选定配置目录的 `admin` 子目录中查找唯一的 `runtime-scope-admin-*.lock` 文件。如果存在多个匹配文件或无法确定目标，请停止并寻求操作者支持。将这个损坏的锁文件移至活动目录之外的私有备份位置，并保留其内容。不要删除运行时身份、Admin 状态或 OAuth 文件。以预期的服务用户重新启动并登录，确认没有 `writer_lock_unavailable` 警告后，再恢复自动启动。写入者仍活动时移动锁是不安全的。
+确认所有写入者已停止后，在选定配置目录的 `admin` 子目录中查找唯一的 `runtime-scope-admin-*.lock` 文件。如果存在多个匹配文件或无法确定目标，请停止并寻求操作者支持。将这个损坏的锁文件移至活动目录之外的私有备份位置，并保留其内容。不要删除运行时身份、Admin 状态或 OAuth 文件。保持运行时停止，以预期的服务用户重新执行 `1mcp admin reset-password --config-dir <目录> --username <已有用户名>`，并确认恢复成功。然后重启运行时，运行 `1mcp admin login --context <名称> --username <已有用户名> --json`，确认结果中没有 `details.reason` 为 `writer_lock_unavailable` 的警告，再恢复自动启动。普通文本输出中的对应警告为 “Admin login succeeded, but mutation commands are currently unavailable”。写入者仍活动时移动锁是不安全的。
 
 ## Admin Session 与 OAuth 的区别
 

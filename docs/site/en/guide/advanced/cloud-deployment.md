@@ -113,7 +113,7 @@ Use this procedure when you have local write access to the runtime's actual conf
 
 ### Windows PowerShell
 
-Replace the example service name, directory, account and target name with values from the service's actual configuration. Run PowerShell with the filesystem and service permissions needed by your installation. If a scheduled task starts the runtime, disable that task before stopping it and re-enable it only after recovery.
+Replace the example service name, directory, account and target name with values from the service's actual configuration. Run PowerShell as the intended service user with the filesystem and service permissions needed by your installation. Recovery preserves the existing state file owner and DACL on a verified replacement before publishing. If the owner or ACL cannot be read, preserved or verified, recovery fails without replacing state. It does not grant broader permissions or require changing the existing directory ACL. If a scheduled task starts the runtime, disable that task before stopping it and re-enable it only after recovery.
 
 ```powershell
 # Inspect the configured launch command; also check the service's environment/wrapper configuration.
@@ -137,7 +137,7 @@ If recovery is interrupted, keep automatic restarts disabled and confirm the rec
 
 A malformed Admin writer lock needs a separate offline repair. First stop every runtime, supervisor and recovery CLI using this directory, disable their automatic launches, and verify the selected scope is stopped with the same-build status command. Check the service manager and process inventory as well. If you cannot prove that all writers are stopped, do not move any lock.
 
-With all writers verified stopped, identify the single `runtime-scope-admin-*.lock` file under the selected configuration directory’s `admin` subdirectory. If multiple matching files exist or the target is uncertain, stop and obtain operator support. Move that one malformed lock to a private backup outside the active directory, preserving its contents. Do not remove the runtime identity, Admin state or OAuth files. Restart with the intended service user, log in again, and confirm there is no `writer_lock_unavailable` warning before restoring automatic launches. Moving a lock while a writer is active is unsafe.
+With all writers verified stopped, identify the single `runtime-scope-admin-*.lock` file under the selected configuration directory’s `admin` subdirectory. If multiple matching files exist or the target is uncertain, stop and obtain operator support. Move that one malformed lock to a private backup outside the active directory, preserving its contents. Do not remove the runtime identity, Admin state or OAuth files. While the runtime is still stopped, rerun `1mcp admin reset-password --config-dir <directory> --username <existing-name>` as the intended service user and require recovery to succeed. Then restart the runtime and run `1mcp admin login --context <name> --username <existing-name> --json`. Confirm the result has no warning whose `details.reason` is `writer_lock_unavailable` before restoring automatic launches. In ordinary text output, the corresponding warning says “Admin login succeeded, but mutation commands are currently unavailable”. Moving a lock while a writer is active is unsafe.
 
 ## Admin Session vs OAuth
 
