@@ -226,7 +226,30 @@ function loseCatalog(connection: LegacyOutboundConnection): void {
 
 /** Capture changes missed during the gap once, without polling the other backends. */
 async function refreshRecoveredCatalog(sources: CatalogSource[], signal: AbortSignal): Promise<void> {
-  const source = sources.find((entry) => isCatalogSourceCurrent(entry.owner, entry));
+  // The client opening the stream need not own the grant used for the refresh.
+  let source: CatalogSource | undefined;
+  for (const entry of sources) {
+    if (signal.aborted) return;
+    const { owner } = entry;
+    if (!attached(entry) || owner.inbound.status !== ServerStatus.Connected) continue;
+    const authorize = owner.authorize;
+    if (owner.requiresAuthorization && !authorize) continue;
+    if (authorize) {
+      try {
+        await deliverBounded(owner, async () => {
+          if (!(await authorize())) throw new Error('Subscription authorization lost');
+        });
+      } catch {
+        terminate(owner);
+        continue;
+      }
+    }
+    if (signal.aborted) return;
+    if (!entry.feed?.sources.has(entry) || owner.inbound.status !== ServerStatus.Connected) continue;
+    if (!isCatalogSourceCurrent(owner, entry)) continue;
+    source = entry;
+    break;
+  }
   if (!source) return;
   const { owner, connectionKey, kind } = source;
   const visibility = ownerVisibility(owner, kind);
