@@ -1020,6 +1020,38 @@ describe('ModernSdkClientAdapter custom HTTP headers', () => {
     expect(listen).toHaveBeenCalledTimes(2);
   });
 
+  it('retires tool headers and pending pages when a catalog recovery is aborted', async () => {
+    const { adapter, client, transport, request } = mockedHttpAdapter();
+    vi.spyOn(client, 'getServerCapabilities').mockReturnValue({ tools: { listChanged: true } });
+    vi.spyOn(client, 'listen').mockImplementation(async (filter) => {
+      await transport.send({
+        jsonrpc: '2.0',
+        id: 'catalog',
+        method: 'subscriptions/listen',
+        params: { notifications: filter },
+      } as never);
+      return { honoredFilter: filter, closed: new Promise<'remote'>(() => {}), close: async () => {} };
+    });
+    const controller = new AbortController();
+    await ensureModernSubscriptionCoverage(adapter, { toolsListChanged: true }, controller.signal);
+    request.mockResolvedValueOnce({ tools: [tool], nextCursor: 'next' } as never);
+    await list(adapter);
+    await call(adapter);
+    expect(request.mock.calls.at(-1)?.at(-1)).toHaveProperty('headers', { 'Mcp-Param-Region': 'west' });
+
+    let finish!: (value: never) => void;
+    request.mockImplementationOnce(() => new Promise((resolve) => (finish = resolve)) as never);
+    const pending = list(adapter, 'next');
+    await vi.waitFor(() => expect(finish).toBeTypeOf('function'));
+    controller.abort();
+    await call(adapter);
+    expect(request.mock.calls.at(-1)?.at(-1)).toHaveProperty('headers', {});
+    finish({ tools: [tool] } as never);
+    await pending;
+    await call(adapter);
+    expect(request.mock.calls.at(-1)?.at(-1)).toHaveProperty('headers', {});
+  });
+
   it('invalidates declarations when the owned catalog subscription is lost', async () => {
     const { adapter, client, transport, request } = mockedHttpAdapter();
     vi.spyOn(client, 'getServerCapabilities').mockReturnValue({ tools: { listChanged: true } });

@@ -577,6 +577,7 @@ export class ModernSdkClientAdapter implements LegacySdkAdapter {
     );
     const retired = () => {
       if (this.catalogSubscription !== pending) return;
+      this.clearToolHeaders();
       this.catalogGeneration++;
       this.catalogSubscription = undefined;
     };

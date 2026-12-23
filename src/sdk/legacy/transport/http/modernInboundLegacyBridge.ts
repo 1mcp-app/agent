@@ -18,7 +18,11 @@ import {
   applyModernCatalogCoverage,
   ensureModernSubscriptionCoverage,
 } from '@src/sdk/legacy/client/runtime/modernSubscriptions.js';
-import { catalogFeed, retryExhaustedCatalog } from '@src/sdk/legacy/server/protocol/resourceSubscriptions.js';
+import {
+  catalogFeed,
+  isCatalogKindRecovering,
+  retryExhaustedCatalog,
+} from '@src/sdk/legacy/server/protocol/resourceSubscriptions.js';
 import {
   ClientCapabilitiesSchema,
   CreateMessageRequestSchema,
@@ -224,7 +228,7 @@ async function prepareCatalogFilter(
           signal?.throwIfAborted();
         }
       }
-      if (feed.retryAt !== undefined || catalogFeed(connection) !== feed || feed.generation !== generation) {
+      if (isCatalogKindRecovering(feed, kind) || catalogFeed(connection) !== feed || feed.generation !== generation) {
         supported = false;
         break;
       }

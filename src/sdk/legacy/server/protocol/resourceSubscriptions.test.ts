@@ -908,6 +908,39 @@ describe('owned legacy resource subscriptions', () => {
     expect(first.adapter.notify).not.toHaveBeenCalled();
   });
 
+  it('shares retries when reopening a declined list fails before acknowledgement', async () => {
+    watchCatalog();
+    upstream.capabilities = { tools: { listChanged: true } };
+    mocks.coverage
+      .mockResolvedValueOnce({})
+      .mockRejectedValueOnce(new Error('listen rejected'))
+      .mockRejectedValueOnce(new Error('still offline'))
+      .mockResolvedValue({ toolsListChanged: true });
+    const previous = fixture();
+    await setupClientToServerNotifications(connections, previous);
+    await cleanupOwnedResources(previous);
+    loseCatalog();
+
+    const clients = [fixture(), fixture()];
+    for (const client of clients) await setupClientToServerNotifications(connections, client);
+    await vi.advanceTimersByTimeAsync(999);
+    expect(mocks.coverage).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(mocks.coverage).toHaveBeenCalledTimes(3);
+    expect(upstream.capabilities.tools).toEqual({ listChanged: false });
+    await vi.advanceTimersByTimeAsync(1);
+    expect(mocks.coverage).toHaveBeenCalledTimes(4);
+    expect(mocks.acquire).toHaveBeenCalledOnce();
+    expect(previous.adapter.notify).not.toHaveBeenCalled();
+    for (const client of clients) {
+      expect(client.adapter.close).not.toHaveBeenCalled();
+      expect(client.adapter.notify).toHaveBeenCalledExactlyOnceWith({
+        method: 'notifications/tools/list_changed',
+        params: { server: 'backend' },
+      });
+    }
+  });
+
   it('renegotiates a declined list for the next ordinary client after the last owner leaves', async () => {
     watchCatalog();
     upstream.capabilities = { tools: { listChanged: true } };
@@ -1018,6 +1051,35 @@ describe('owned legacy resource subscriptions', () => {
     expect(client.adapter.notify).toHaveBeenCalledOnce();
   });
 
+  it('retries an overtaken tool refresh even when client notifications are disabled', async () => {
+    const client = fixture();
+    watchCatalog(client);
+    const manager = AgentConfigManager.getInstance();
+    const get = manager.get.bind(manager);
+    const feature = vi.spyOn(manager, 'get');
+    try {
+      feature.mockImplementation((key) =>
+        key === 'features' ? ({ ...get('features'), clientNotifications: false } as never) : get(key),
+      );
+      const gate = deferred();
+      mocks.coverage.mockResolvedValue({ toolsListChanged: true });
+      mocks.acquire.mockReturnValueOnce(gate.promise.then(() => ({ hasFailedSources: () => false })));
+      loseCatalog();
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(mocks.acquire).toHaveBeenCalledOnce();
+      enqueueOwnedCatalogNotification(connections, client, upstream, { method: 'notifications/tools/list_changed' });
+      gate.resolve();
+      await vi.advanceTimersByTimeAsync(1999);
+      expect(mocks.acquire).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(mocks.acquire).toHaveBeenCalledTimes(2);
+      expect(client.adapter.notify).not.toHaveBeenCalled();
+      expect(client.adapter.close).not.toHaveBeenCalled();
+    } finally {
+      feature.mockRestore();
+    }
+  });
+
   it('bounds catalog retries without disconnecting ordinary clients', async () => {
     const client = fixture();
     watchCatalog(client);
@@ -1028,7 +1090,10 @@ describe('owned legacy resource subscriptions', () => {
     expect(client.adapter.close).not.toHaveBeenCalled();
   });
 
-  async function requestCatalog(subscriptionSignal?: AbortSignal) {
+  async function requestCatalog(
+    subscriptionSignal?: AbortSignal,
+    subscriptionListKinds: InboundConnection['subscriptionListKinds'] = ['tools', 'resources'],
+  ) {
     const server = new Server({ name: 'bridge', version: '1' });
     const manager = {
       getClients: () => connections,
@@ -1039,7 +1104,7 @@ describe('owned legacy resource subscriptions', () => {
       manager as never,
       {},
       {
-        subscriptionListKinds: ['tools', 'resources'],
+        subscriptionListKinds,
         subscriptionNotification: vi.fn(),
         subscriptionSignal,
       },
@@ -1050,6 +1115,22 @@ describe('owned legacy resource subscriptions', () => {
       await bridge.close();
     }
   }
+
+  it('accepts tools without retrying an unrelated resource refresh during backoff or exhaustion', async () => {
+    const client = fixture();
+    watchCatalog(client);
+    mocks.coverage.mockResolvedValue({ toolsListChanged: true });
+    mocks.acquire.mockResolvedValue({ hasFailedSources: (kind: string) => kind === 'resources' });
+    catchUpRestoredCatalog(upstream, ['resources']);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(await requestCatalog(undefined, ['resources'])).toEqual({});
+    expect(await requestCatalog(undefined, ['tools'])).toEqual({ toolsListChanged: true });
+    expect(mocks.acquire).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(await requestCatalog(undefined, ['tools'])).toEqual({ toolsListChanged: true });
+    expect(mocks.acquire).toHaveBeenCalledTimes(5);
+    expect(mocks.coverage).toHaveBeenCalledTimes(2);
+  });
 
   it('lets a fresh explicit request recover exhausted coverage without draining ordinary clients', async () => {
     const client = fixture();

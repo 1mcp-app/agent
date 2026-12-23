@@ -60,7 +60,10 @@ async function setupCatalogCoverage(
       if (feed.retryAt === undefined) {
         const generation = feed.generation;
         const accepted = await ensureModernSubscriptionCoverage(adapter, filter).catch((error: unknown) => {
-          if (feed.generation === generation || inbound.subscriptionListKinds) throw error;
+          if (inbound.subscriptionListKinds !== undefined) throw error;
+          if (connection.adapter !== adapter || connection.status !== ClientStatus.Connected) throw error;
+          if (adapter.state === 'stopping' || adapter.state === 'stopped') throw error;
+          if (feed.generation === generation) interrupted = feed;
         });
         if (feed !== catalogFeed(connection)) throw new Error('Catalog subscription coverage changed');
         if (feed.generation !== generation) {
@@ -74,8 +77,8 @@ async function setupCatalogCoverage(
     }
   }
   for (const kind of kinds) registerOwnedCatalogConnection(connections, inbound, connection, kind);
-  // A close before the first source attached had no owner to retry for.
-  if (interrupted?.sources.size) scheduleCatalogRetry(interrupted);
+  // A rejected listen or an early close can precede the first owner. Keep any shared backoff.
+  if (interrupted?.sources.size && interrupted.retryAt === undefined) scheduleCatalogRetry(interrupted);
 }
 
 /**

@@ -209,6 +209,10 @@ function attached(source: CatalogSource): boolean {
   return !source.feed || catalogFeed(source.connection) === source.feed;
 }
 
+export function isCatalogKindRecovering(feed: CatalogFeed, kind: CatalogSource['kind']): boolean {
+  return feed.retryAt !== undefined && (!feed.restoring || feed.restoring.has(kind));
+}
+
 export function scheduleCatalogRetry(feed: CatalogFeed): void {
   const delay = CATALOG_RETRY_DELAYS[feed.attempts];
   feed.retryAt = delay === undefined ? 'exhausted' : Date.now() + delay;
@@ -220,6 +224,7 @@ export function retryExhaustedCatalog(
   kind: CatalogSource['kind'],
 ): Promise<void> | undefined {
   const feed = catalogFeed(connection);
+  if (!isCatalogKindRecovering(feed, kind)) return;
   if (feed.explicitRetry) return feed.explicitRetry;
   if (feed.retryAt !== 'exhausted' || feed.opening) return;
   if (!supportsListChanged(connection, kind) && !declinedCatalogChanges(connection, kind)) return;
@@ -861,7 +866,7 @@ export function registerOwnedCatalogConnection(
   if (!visibility.serverCandidates.has(key)) return;
   const feed =
     !preparationIdentity && connection.adapter.protocol?.era === 'modern' ? catalogFeed(connection) : undefined;
-  if (selected !== undefined && feed?.retryAt !== undefined && (!feed.restoring || feed.restoring.has(kind)))
+  if (selected !== undefined && feed && isCatalogKindRecovering(feed, kind))
     throw new Error('Catalog subscription coverage changed');
   const owner = getOwner(connections, inbound);
   owner.catalogKinds.add(kind);
@@ -954,7 +959,6 @@ export function enqueueOwnedCatalogNotification(
   const kind = notification.method.split('/')[1];
   for (const owner of owners.get(inbound)?.values() ?? []) {
     if (owner.closed) continue;
-    if (!allowsOwnedNotification(owner.inbound, notification)) continue;
     const covered = Array.from(owner.catalogs.values()).find(
       (source) =>
         source.connection === connection &&
@@ -969,7 +973,7 @@ export function enqueueOwnedCatalogNotification(
 function enqueueCatalogSource(source: CatalogSource, notification: Update): void {
   const { owner, feed } = source;
   if (feed && !supportsListChanged(source.connection, source.kind)) return;
-  if (feed?.retryAt !== undefined && (!feed.restoring || feed.restoring.has(source.kind))) {
+  if (feed && isCatalogKindRecovering(feed, source.kind)) {
     // Invalidate the snapshot, not queued events for lists that stayed live.
     if (feed.opening) feed.refreshRevision++;
     return;
