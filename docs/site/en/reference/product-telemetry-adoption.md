@@ -23,7 +23,7 @@ The receiver has a fixed family catalog. Grouped roots share one aggregate and c
 | `project`                                | release, drain, status, resume, recover; prepare default/start/inspect/status/wait/cancel/retry                                               | `project`     |
 | `bootstrap`                              | Agent hook delivery                                                                                                                           | `project`     |
 | `auth`                                   | login, status, logout, export-oauth-credentials, export-upstream-credentials                                                                  | `auth`        |
-| `admin`                                  | bootstrap, login, status, logout                                                                                                              | `auth`        |
+| `admin`                                  | bootstrap, reset-password, login, status, logout                                                                                              | `auth`        |
 | `app`                                    | consolidate, restore, list, discover, status, backups                                                                                         | `config`      |
 | `cli-setup`                              | Codex/Claude hooks and preparation-skill setup                                                                                                | `config`      |
 | `target`                                 | add, use, export, import, doctor, current, list, inspect, delete, rename, verify                                                              | `config`      |

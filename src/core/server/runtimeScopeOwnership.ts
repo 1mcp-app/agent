@@ -24,7 +24,8 @@ const OWNER_RECORD_NAME = 'owner.json';
 const STOP_LOCK_RECORD_NAME = 'lock.json';
 const CLAIM_ATTEMPTS = 8;
 
-export type RuntimeScopeClaimantKind = 'foreground-http' | 'foreground-stdio' | 'background-supervisor';
+export type RuntimeScopeClaimantKind =
+  'foreground-http' | 'foreground-stdio' | 'background-supervisor' | 'offline-admin-recovery';
 
 export interface RuntimeScopeOwnershipRecord {
   version: 1;
@@ -78,7 +79,7 @@ const runtimeScopeOwnershipRecordSchema = z.object({
   version: z.literal(1),
   pid: z.number().int().positive(),
   claimId: z.string().min(1),
-  kind: z.enum(['foreground-http', 'foreground-stdio', 'background-supervisor']),
+  kind: z.enum(['foreground-http', 'foreground-stdio', 'background-supervisor', 'offline-admin-recovery']),
   claimedAt: z.string().datetime(),
   processIdentity: processIdentitySchema.optional(),
   identityEvidence: unavailableIdentityEvidenceSchema.optional(),

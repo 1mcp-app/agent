@@ -96,6 +96,45 @@ ONE_MCP_ADMIN_PASSWORD='use-a-long-random-password' \
 
 两种 bootstrap 路径都只会在没有任何 Admin Account 时创建第一个账号。首次启动成功后，从服务环境中移除密码。
 
+## 恢复本地 Admin 访问权限 {#recover-local-admin-access}
+
+当已有 Admin Account 的密码丢失，且你拥有运行时实际配置目录的本地写入权限时，可使用此流程。先检查 `1mcp admin reset-password --help`；0.40.4 和 0.41.0 没有此恢复命令，请升级到包含它的发行版。`admin bootstrap` 仅创建首个账户；修改 `ONE_MCP_ADMIN_USERNAME` / `ONE_MCP_ADMIN_PASSWORD` 不会改变已有凭据。
+
+**POSIX 前提条件。** 从原服务配置确认实际运行服务的用户。确认该用户拥有所选目录中的 Admin 状态文件，并以同一用户执行恢复。如果文件所有者不同，或者服务依赖组权限或 ACL 访问其他用户的文件，请先停止操作，由服务管理员核对并修正所有权。CLI 只能验证文件所有者。其他用户即使在密码提示时取消，也可能已创建仅该用户可访问的 Linux 生命周期锁文件。替换后的状态文件使用 `0600` 权限，不保留组权限或文件 ACL。
+
+1. 从服务的启动命令或环境中查明实际配置目录。使用 `--config` 文件的父目录，或 `--config-dir` / `ONE_MCP_CONFIG_DIR` 的值。Windows 服务账户的默认目录可能不同于交互式账户，请勿根据自己的主目录猜测。确定目录后，请从当前终端清除 `ONE_MCP_CONFIG` 和 `ONE_MCP_CONFIG_DIR`，再显式传入一个选择器。恢复会拒绝同时存在的两个选择器（包括继承的值），避免修改非预期作用域。
+2. 禁用计划恢复和自动重启，再停止该目录对应的服务、监督进程或前台运行时。CLI 管理的后台运行时使用 `1mcp serve --config-dir <目录> --stop`；操作系统服务使用其服务管理器。
+3. 在本地交互式终端运行 `1mcp admin reset-password --config-dir <目录> --username <已有用户名>`。输入并确认至少 12 个字符且不同于当前密码的新密码。重复使用当前密码会被拒绝，凭据及会话均不会更改。提示不会回显密码；请勿通过参数或管道传入。此命令不需要旧密码或 Admin Session。
+4. 通过原服务管理器重启运行时，并恢复预期的自动重启策略。使用新密码登录 `/admin`，或对指向该运行时的目标运行 `1mcp admin login --context <名称> --username <已有用户名>`。旧密码和该账户所有已有浏览器及 CLI Admin Session 应均失效。
+
+### Windows PowerShell
+
+将下方服务名、目录、账户和目标名替换为服务实际配置的值。请以预期的服务用户运行 PowerShell，并具有安装所需的文件系统及服务权限。恢复会在发布前保留并验证替换文件的所有者和 DACL。如果无法读取、保留或验证所有者或 ACL，恢复会拒绝替换状态，不会扩大权限，也不要求修改现有目录的 ACL。如果运行时由计划任务启动，请先禁用该任务，恢复后再重新启用。
+
+```powershell
+# 查看服务启动命令；同时检查服务的环境或包装程序配置。
+Get-CimInstance Win32_Service -Filter "Name='OneMCP'" | Select-Object Name, PathName, StartName
+$RuntimeConfigDir = 'C:\ProgramData\1mcp'
+Remove-Item Env:ONE_MCP_CONFIG, Env:ONE_MCP_CONFIG_DIR -ErrorAction SilentlyContinue
+Stop-Service -Name 'OneMCP'
+# CLI 管理的后台安装改用：1mcp serve --config-dir $RuntimeConfigDir --stop
+1mcp admin reset-password --config-dir $RuntimeConfigDir --username operator
+if ($LASTEXITCODE -ne 0) { throw '恢复失败；重启前请先解决报告的错误' }
+Start-Service -Name 'OneMCP'
+1mcp admin login --context local --config-dir $RuntimeConfigDir --username operator
+1mcp admin status --context local --config-dir $RuntimeConfigDir
+```
+
+恢复不接受远程 URL 或命名 context（包括 `local`）；只有后续登录使用 context。生命周期元数据表明运行中或不可读、写入锁不可用、账户状态不可读、用户名未知或账户已禁用时，恢复均会拒绝且不更改凭据。请检查目录和权限；对于陈旧的生命周期元数据，请使用受支持的运行时恢复流程，不要删除身份文件。恢复不会创建或重新启用账户，也不会修改 OAuth 凭据。
+
+### 恢复中断与写入锁
+
+恢复中断后，请保持自动重启禁用，并确认恢复进程已经退出。使用同一个支持恢复的二进制文件运行 `1mcp serve --config-dir <目录> --status`，它可以回收已确认死亡的恢复进程所持有的声明。只有状态显示作用域已停止后，才能重试恢复或启动服务。请在替换或降级恢复二进制文件之前完成此步骤，因为旧版本无法识别恢复声明类型。活动所有者或无法验证的所有者仍受保护。
+
+损坏的 Admin 写入锁需要单独离线修复。请先停止使用该目录的所有运行时、监督进程及恢复 CLI，禁用其自动启动，并使用同版本的状态命令确认选定作用域已停止。同时检查服务管理器和进程列表。如果无法确认所有写入者均已停止，请勿移动任何锁。
+
+确认所有写入者已停止后，在选定配置目录的 `admin` 子目录中查找唯一的 `runtime-scope-admin-*.lock` 文件。如果存在多个匹配文件或无法确定目标，请停止并寻求操作者支持。将这个损坏的锁文件移至活动目录之外的私有备份位置，并保留其内容。不要删除运行时身份、Admin 状态或 OAuth 文件。保持运行时停止，以预期的服务用户重新执行 `1mcp admin reset-password --config-dir <目录> --username <已有用户名>`，并确认恢复成功。然后重启运行时，在交互式终端运行 `1mcp admin login --context <名称> --username <已有用户名>`，并按提示输入新密码。确认登录成功且没有出现 “Admin login succeeded, but mutation commands are currently unavailable” 警告后，再恢复自动启动。写入者仍活动时移动锁是不安全的。
+
 ## Admin Session 与 OAuth 的区别
 
 Admin Session 授权与 OAuth/client-token 授权彼此独立。

@@ -23,7 +23,7 @@ description: 产品使用遥测中的固定命令分类与运行时管理功能�
 | `project`                                | release、drain、status、resume、recover；prepare 默认操作及 start、inspect、status、wait、cancel、retry                                        | `project`    |
 | `bootstrap`                              | 代理钩子指令分发                                                                                                                               | `project`    |
 | `auth`                                   | login、status、logout、export-oauth-credentials、export-upstream-credentials                                                                   | `auth`       |
-| `admin`                                  | bootstrap、login、status、logout                                                                                                               | `auth`       |
+| `admin`                                  | bootstrap、reset-password、login、status、logout                                                                                               | `auth`       |
 | `app`                                    | consolidate、restore、list、discover、status、backups                                                                                          | `config`     |
 | `cli-setup`                              | Codex/Claude 钩子及准备技能设置                                                                                                                | `config`     |
 | `target`                                 | add、use、export、import、doctor、current、list、inspect、delete、rename、verify                                                               | `config`     |

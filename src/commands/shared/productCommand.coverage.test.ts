@@ -6,7 +6,7 @@ import type { Argv } from 'yargs';
 import { productCommandFamily } from './productCommandFamily.js';
 
 const expected = {
-  admin: ['bootstrap', 'login', 'status', 'logout'],
+  admin: ['bootstrap', 'reset-password', 'login', 'status', 'logout'],
   app: ['consolidate', 'restore', 'list', 'discover', 'status', 'backups'],
   auth: ['login', 'status', 'logout', 'export-oauth-credentials', 'export-upstream-credentials'],
   bootstrap: [],

@@ -102,6 +102,45 @@ ONE_MCP_ADMIN_PASSWORD='use-a-long-random-password' \
 
 Both bootstrap paths create the first account only when no Admin Account exists. Remove the password from service environment after the first successful start.
 
+## Recover Local Admin Access {#recover-local-admin-access}
+
+Use this procedure when you have local write access to the runtime's actual configuration directory and have lost an existing Admin Account password. Check `1mcp admin reset-password --help` first; 0.40.4 and 0.41.0 have no recovery command. Upgrade to a release that includes it. `admin bootstrap` creates only the first account, and changing `ONE_MCP_ADMIN_USERNAME` / `ONE_MCP_ADMIN_PASSWORD` leaves existing credentials unchanged.
+
+**POSIX prerequisite.** Identify the service's effective user in the original service configuration. Confirm that this user owns the Admin state file in the selected directory and run recovery as that same user. If ownership differs, or the service depends on group or ACL access to another user's file, stop and have the service administrator reconcile ownership first. The CLI can verify the file owner only. A different operator can create private Linux lifecycle locks even if they cancel at the prompt. Replacement state uses mode `0600` and does not carry over group or ACL access.
+
+1. Find the configuration directory used by the service's launch command or environment. Use the parent directory of its `--config` file, or its `--config-dir` / `ONE_MCP_CONFIG_DIR` value. A Windows service account can have a different default directory from your interactive account. Do not guess from your own home directory. After identifying the directory, clear `ONE_MCP_CONFIG` and `ONE_MCP_CONFIG_DIR` from the current shell and pass one explicit selector. Recovery rejects both selectors together, including inherited values, rather than choosing a potentially unintended scope.
+2. Disable scheduled recovery and automatic restarts, then stop the service and any supervisor or foreground runtime for that directory. For a CLI-managed background runtime, use `1mcp serve --config-dir <directory> --stop`. For an OS service, use its service manager.
+3. In an interactive local terminal, run `1mcp admin reset-password --config-dir <directory> --username <existing-name>`. Enter and confirm a new password of at least 12 characters that differs from the current password. Reuse is rejected without changing credentials or sessions. The prompts do not echo the password; do not pass it in arguments or pipe it. The command requires no old password or Admin Session.
+4. Restart the runtime through its original service manager and restore the intended automatic restart policy. Log in to `/admin` with the new password, or use `1mcp admin login --context <name> --username <existing-name>` for a target pointing to that runtime. The old password and all previous browser and CLI Admin Sessions for that account must fail.
+
+### Windows PowerShell
+
+Replace the example service name, directory, account and target name with values from the service's actual configuration. Run PowerShell as the intended service user with the filesystem and service permissions needed by your installation. Recovery preserves the existing state file owner and DACL on a verified replacement before publishing. If the owner or ACL cannot be read, preserved or verified, recovery fails without replacing state. It does not grant broader permissions or require changing the existing directory ACL. If a scheduled task starts the runtime, disable that task before stopping it and re-enable it only after recovery.
+
+```powershell
+# Inspect the configured launch command; also check the service's environment/wrapper configuration.
+Get-CimInstance Win32_Service -Filter "Name='OneMCP'" | Select-Object Name, PathName, StartName
+$RuntimeConfigDir = 'C:\ProgramData\1mcp'
+Remove-Item Env:ONE_MCP_CONFIG, Env:ONE_MCP_CONFIG_DIR -ErrorAction SilentlyContinue
+Stop-Service -Name 'OneMCP'
+# For CLI-managed background installs instead: 1mcp serve --config-dir $RuntimeConfigDir --stop
+1mcp admin reset-password --config-dir $RuntimeConfigDir --username operator
+if ($LASTEXITCODE -ne 0) { throw 'Recovery failed; resolve the reported error before restarting' }
+Start-Service -Name 'OneMCP'
+1mcp admin login --context local --config-dir $RuntimeConfigDir --username operator
+1mcp admin status --context local --config-dir $RuntimeConfigDir
+```
+
+Recovery refuses remote URLs and named contexts, including `local`; only the subsequent login uses a context. Active or unreadable lifecycle metadata, an unavailable writer lock, unreadable account state, an unknown username, or a disabled account causes recovery to fail without changing credentials. Check the selected directory and permissions; use the supported runtime recovery procedure for stale lifecycle metadata. Do not delete identity files. Recovery never creates or re-enables an account and does not modify OAuth credentials.
+
+### Interrupted Recovery and Writer Locks
+
+If recovery is interrupted, keep automatic restarts disabled and confirm the recovery process has exited. With the same recovery-capable binary, run `1mcp serve --config-dir <directory> --status`. This can reclaim a provably dead recovery claim. Retry recovery or start the service only after status reports that the scope is stopped. Perform this step before replacing or downgrading the recovery binary, because older versions cannot interpret the recovery claimant kind. A live or unverifiable owner remains protected.
+
+A malformed Admin writer lock needs a separate offline repair. First stop every runtime, supervisor and recovery CLI using this directory, disable their automatic launches, and verify the selected scope is stopped with the same-build status command. Check the service manager and process inventory as well. If you cannot prove that all writers are stopped, do not move any lock.
+
+With all writers verified stopped, identify the single `runtime-scope-admin-*.lock` file under the selected configuration directory’s `admin` subdirectory. If multiple matching files exist or the target is uncertain, stop and obtain operator support. Move that one malformed lock to a private backup outside the active directory, preserving its contents. Do not remove the runtime identity, Admin state or OAuth files. While the runtime is still stopped, rerun `1mcp admin reset-password --config-dir <directory> --username <existing-name>` as the intended service user and require recovery to succeed. Then restart the runtime and run `1mcp admin login --context <name> --username <existing-name>` in an interactive terminal. Enter the new password at the prompt. Before restoring automatic launches, confirm login succeeded without the warning “Admin login succeeded, but mutation commands are currently unavailable”. Moving a lock while a writer is active is unsafe.
+
 ## Admin Session vs OAuth
 
 Admin Session authorization is separate from OAuth/client-token authorization.

@@ -321,6 +321,8 @@ function appendRuntimeDetails(lines: string[], info: ServerPidInfo, ready: boole
 
 function formatOwnershipKind(kind: RuntimeScopeOwnershipRecord['kind']): string {
   switch (kind) {
+    case 'offline-admin-recovery':
+      return 'offline Admin recovery';
     case 'foreground-http':
       return 'foreground HTTP';
     case 'foreground-stdio':

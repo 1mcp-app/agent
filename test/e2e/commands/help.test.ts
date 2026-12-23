@@ -13,7 +13,7 @@ const commandPaths = [
   'inspect',
   'run',
   'wait',
-  ...['', 'bootstrap', 'login', 'status', 'logout'].map((sub) => `admin ${sub}`.trim()),
+  ...['', 'bootstrap', 'reset-password', 'login', 'status', 'logout'].map((sub) => `admin ${sub}`.trim()),
   ...['', 'consolidate', 'restore', 'list', 'discover', 'status', 'backups'].map((sub) => `app ${sub}`.trim()),
   ...['', 'login', 'status', 'logout', 'export-oauth-credentials', 'export-upstream-credentials'].map((sub) =>
     `auth ${sub}`.trim(),

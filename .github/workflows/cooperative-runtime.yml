@@ -68,6 +68,10 @@ jobs:
         if: matrix.runtime != 'SEA'
         run: pnpm test:unit src/sdk/legacy/client/runtime/releasedSdkLifecycle.test.ts src/application/projectLifecycle.test.ts src/core/server/clientInstancePool.lifecycle.test.ts src/core/server/clientInstancePool.test.ts
 
+      - name: Verify Windows Admin recovery preserves file permissions
+        if: runner.os == 'Windows' && matrix.runtime == 'Node'
+        run: pnpm test:unit src/commands/admin/resetPassword.windows.test.ts
+
       - name: Verify cooperative lifecycle with Node
         if: matrix.runtime != 'SEA'
         env:
