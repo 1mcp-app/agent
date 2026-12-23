@@ -109,7 +109,7 @@ export async function createModernInteractionBinding(
   const snapshot = await acquireRuntimeCapabilityCatalog(
     connections,
     visibility,
-    kind === 'resources' ? { signal } : { serverConfigs, signal },
+    kind === 'resources' ? { signal, reuse: true } : { serverConfigs, signal, reuse: true },
   );
   const selected =
     kind === 'resources' ? resolveResourceRoute(snapshot, publicIdentity) : snapshot.resolve(kind, publicIdentity);

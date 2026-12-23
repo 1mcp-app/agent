@@ -1176,7 +1176,7 @@ describe('runtime capability catalog', () => {
       try {
         const snapshot = await acquireRuntimeCapabilityCatalog(connections, visibility);
         const uri = snapshot.projectUnlistedResource('server', 'file:///hidden');
-        const source = registration.mock.calls.find(([, provider]) => provider === connection)?.[0];
+        const source = registration.mock.calls.at(-1)?.[0];
         expect(source).toBeDefined();
         pagination.advanceCapabilityPaginationGeneration(source!, kind);
         expect(snapshot.resolve('resources', uri)).toBeUndefined();

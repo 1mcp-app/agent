@@ -96,6 +96,7 @@ const BACKGROUND_STARTUP_OPTION_KEYS = [
   'lazy-inline-catalog',
   'lazy-catalog-format',
   'lazy-direct-expose',
+  'catalog-max-age-ms',
   'lazy-cache-max-entries',
   'lazy-cache-ttl',
   'lazy-preload',

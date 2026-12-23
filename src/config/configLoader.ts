@@ -131,7 +131,11 @@ export function loadAppConfigFromTomlPath(tomlPath: string): ApplicationConfig {
   } catch (error) {
     if (error instanceof ZodError) {
       // Never discard authentication settings because one app-level field is invalid.
-      if (error.issues.some((issue) => issue.path[0] === 'inboundHttpEra' || issue.path[0] === 'httpBodyLimit'))
+      if (
+        error.issues.some((issue) =>
+          ['inboundHttpEra', 'httpBodyLimit', 'catalogMaxAgeMs'].includes(String(issue.path[0])),
+        )
+      )
         throw error;
       logger.error('configLoader.invalid.app.configuration.in.config.toml.ignored.1d694a3c', { error: error });
     } else {

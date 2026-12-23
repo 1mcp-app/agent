@@ -1,0 +1,293 @@
+import { createMockOutboundConnection } from '@test/unit-utils/MockFactories.js';
+
+import { AgentConfigManager } from '@src/core/server/agentConfig.js';
+import type { OutboundConnection } from '@src/core/types/client.js';
+import { schemaBoundary, SchemaBoundaryError } from '@src/core/validation/schemaBoundary.js';
+import {
+  reportCatalogCoverageLoss,
+  reportCatalogCoverageRestored,
+} from '@src/sdk/contracts/catalogCoverageInvalidation.js';
+
+import { CapabilityCatalog } from './capabilityCatalog.js';
+import { createCapabilityVisibility, createResourceRouteOwner } from './capabilityVisibility.js';
+import {
+  acquireRuntimeCapabilityCatalog,
+  evictRuntimeCapabilityCatalogSession,
+  RuntimeCatalogBackendChangedError,
+} from './runtimeCapabilityCatalog.js';
+import { SchemaCache } from './schemaCache.js';
+import { ToolRegistry } from './toolRegistry.js';
+
+type Event = Awaited<ReturnType<OutboundConnection['adapter']['nextEvent']>>;
+const tool = (name: string) => ({ name, inputSchema: { type: 'object' as const } });
+const reuse = { reuse: true };
+function fixture(reliable = true) {
+  let deliver: ((event: Event) => void) | undefined;
+  let tools = [tool('echo'), tool('other')];
+  const request = vi.fn(async ({ method }: { method: string }): Promise<unknown> =>
+    method === 'tools/list' ? { tools } : { content: [{ type: 'text', text: 'ok' }] },
+  );
+  const connection = createMockOutboundConnection({
+    name: 'backend',
+    capabilities: { tools: { listChanged: reliable } },
+    adapter: {
+      request: request as never,
+      nextEvent: vi.fn(
+        () =>
+          new Promise<Event>((resolve) => {
+            deliver = resolve;
+          }),
+      ),
+    },
+  });
+  const connections = new Map([['backend', connection]]);
+  return {
+    connection,
+    connections,
+    request,
+    replaceTools(next: typeof tools) {
+      tools = next;
+    },
+    async changed() {
+      deliver!({ type: 'notification', notification: { method: 'notifications/tools/list_changed' } });
+      await Promise.resolve();
+    },
+    listings: () => request.mock.calls.filter(([request]) => request.method === 'tools/list').length,
+  };
+}
+
+afterEach(() => vi.restoreAllMocks());
+
+describe('runtime catalog reuse', () => {
+  it('performs zero listing, admission, cloning and catalog projection work on warm direct and nested calls', async () => {
+    const f = fixture();
+    const admission = vi.spyOn(schemaBoundary, 'admit');
+    const catalog = new CapabilityCatalog({
+      outboundConnections: f.connections,
+      getServerConfigs: () => ({}),
+      schemaCache: new SchemaCache({ maxEntries: 10 }),
+      getToolRegistry: () => ToolRegistry.empty(),
+    });
+    const invoke = async () => {
+      const snapshot = await acquireRuntimeCapabilityCatalog(f.connections, undefined, reuse);
+      (await snapshot.prepareToolCall('backend_1mcp_echo', {})).assertCurrent();
+      const registry = ToolRegistry.fromCapabilitySnapshot(snapshot);
+      expect(
+        (
+          await catalog.invokeVisibleTool({ server: 'backend', toolName: 'echo', args: {} }, undefined, {
+            toolRegistry: registry,
+          })
+        ).error,
+      ).toBeUndefined();
+      return { snapshot, registry };
+    };
+    const cold = await invoke();
+    const admitted = admission.mock.calls.length;
+    const clone = vi.spyOn(globalThis, 'structuredClone');
+    for (let index = 0; index < 3; index++) {
+      const warm = await invoke();
+      expect(warm.snapshot.generation).toBe(cold.snapshot.generation);
+      expect(warm.registry).toBe(cold.registry);
+      expect(warm.snapshot.getToolDefinition('backend_1mcp_echo')?.tool).toBe(
+        cold.snapshot.getToolDefinition('backend_1mcp_echo')?.tool,
+      );
+    }
+    expect(f.listings()).toBe(1);
+    expect(admission).toHaveBeenCalledTimes(admitted);
+    expect(clone).not.toHaveBeenCalled();
+  });
+
+  it('shares A/B/A discovery and admission while binding each caller resource authority', async () => {
+    const f = fixture();
+    const admission = vi.spyOn(schemaBoundary, 'admit');
+    const a = createCapabilityVisibility([['backend', 'backend']], 'A', undefined, createResourceRouteOwner());
+    const b = createCapabilityVisibility([['backend', 'backend']], 'B', undefined, createResourceRouteOwner());
+    const first = await acquireRuntimeCapabilityCatalog(f.connections, a, reuse);
+    const uri = first.projectUnlistedResource('backend', 'file:///private');
+    const count = admission.mock.calls.length;
+    const second = await acquireRuntimeCapabilityCatalog(f.connections, b, reuse);
+    expect(second.resolve('resources', uri)).toBeUndefined();
+    expect(second.projectUnlistedResource('backend', 'file:///private')).not.toBe(uri);
+    const third = await acquireRuntimeCapabilityCatalog(f.connections, a, reuse);
+    expect(third.resolve('resources', uri)).toBeDefined();
+    expect(f.listings()).toBe(1);
+    expect(admission).toHaveBeenCalledTimes(count);
+    const hidden = await acquireRuntimeCapabilityCatalog(f.connections, createCapabilityVisibility([], 'B'), reuse);
+    expect(hidden.resolve('tools', 'backend_1mcp_echo')).toBeUndefined();
+    const disabled = await acquireRuntimeCapabilityCatalog(f.connections, b, {
+      ...reuse,
+      serverConfigs: { backend: { command: 'backend', disabledTools: ['echo'] } },
+    });
+    expect(disabled.resolve('tools', 'backend_1mcp_echo')).toBeUndefined();
+  });
+
+  it('fences list changes, synchronous coverage loss, and recovery before another dispatch', async () => {
+    const f = fixture();
+    const first = await acquireRuntimeCapabilityCatalog(f.connections, undefined, reuse);
+    const call = await first.prepareToolCall('backend_1mcp_echo', {});
+    f.replaceTools([tool('replacement')]);
+    await f.changed();
+    expect(first.isCurrent()).toBe(false);
+    expect(() => call.assertCurrent()).toThrow();
+    const changed = await acquireRuntimeCapabilityCatalog(f.connections, undefined, reuse);
+    expect(changed.resolve('tools', 'backend_1mcp_echo')).toBeUndefined();
+    reportCatalogCoverageLoss(f.connection.adapter);
+    expect(changed.isCurrent()).toBe(false);
+    await acquireRuntimeCapabilityCatalog(f.connections, undefined, reuse);
+    const count = f.listings();
+    reportCatalogCoverageRestored(f.connection.adapter);
+    await acquireRuntimeCapabilityCatalog(f.connections, undefined, reuse);
+    expect(f.listings()).toBe(count + 1);
+  });
+
+  it.each([false, true])('bounds unannounced change age, including lost advertised coverage=%s', async (lost) => {
+    const f = fixture(lost);
+    const now = vi.spyOn(Date, 'now').mockReturnValue(1000);
+    if (lost) reportCatalogCoverageLoss(f.connection.adapter);
+    await acquireRuntimeCapabilityCatalog(f.connections, undefined, reuse);
+    now.mockReturnValue(30999);
+    await acquireRuntimeCapabilityCatalog(f.connections, undefined, reuse);
+    expect(f.listings()).toBe(1);
+    now.mockReturnValue(31000);
+    await acquireRuntimeCapabilityCatalog(f.connections, undefined, reuse);
+    expect(f.listings()).toBe(2);
+    await acquireRuntimeCapabilityCatalog(f.connections, undefined, { ...reuse, refresh: true });
+    expect(f.listings()).toBe(3);
+  });
+
+  it.each(['notification', 'coverage'] as const)('rejects %s changes during acquisition', async (change) => {
+    const f = fixture();
+    f.request.mockImplementationOnce(async () => {
+      if (change === 'notification') await f.changed();
+      else reportCatalogCoverageLoss(f.connection.adapter);
+      return { tools: [tool('obsolete')] };
+    });
+    await expect(acquireRuntimeCapabilityCatalog(f.connections, undefined, reuse)).rejects.toBeInstanceOf(
+      RuntimeCatalogBackendChangedError,
+    );
+    const fresh = await acquireRuntimeCapabilityCatalog(f.connections, undefined, reuse);
+    expect(fresh.resolve('tools', 'backend_1mcp_obsolete')).toBeUndefined();
+    expect(f.listings()).toBe(2);
+  });
+
+  it('shares concurrent discovery and isolates cancellation of one waiter', async () => {
+    const f = fixture();
+    let finish!: (value: unknown) => void;
+    f.request.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+    );
+    const controller = new AbortController();
+    const first = acquireRuntimeCapabilityCatalog(f.connections, undefined, { ...reuse, signal: controller.signal });
+    const second = acquireRuntimeCapabilityCatalog(f.connections, undefined, reuse);
+    await vi.waitFor(() => expect(f.listings()).toBe(1));
+    controller.abort(new Error('first canceled'));
+    await expect(first).rejects.toThrow('first canceled');
+    finish({ tools: [tool('echo')] });
+    await expect(second).resolves.toBeDefined();
+    expect(f.listings()).toBe(1);
+  });
+
+  it('cancels the upstream request when the final waiter cancels', async () => {
+    const f = fixture();
+    f.request.mockImplementationOnce(() => new Promise(() => {}));
+    const canceled = vi.spyOn(f.connection.adapter, 'cancel');
+    const controller = new AbortController();
+    const pending = acquireRuntimeCapabilityCatalog(f.connections, undefined, { ...reuse, signal: controller.signal });
+    await vi.waitFor(() => expect(f.listings()).toBe(1));
+    controller.abort(new Error('last canceled'));
+    await expect(pending).rejects.toThrow('last canceled');
+    await vi.waitFor(() => expect(canceled).toHaveBeenCalled());
+  });
+
+  it('retries incomplete discovery and admission without promoting them to complete cache hits', async () => {
+    const f = fixture();
+    f.request.mockRejectedValueOnce(new Error('temporary listing failure'));
+    expect(
+      (await acquireRuntimeCapabilityCatalog(f.connections, undefined, reuse)).capabilityMeta?.tools,
+    ).toBeDefined();
+    await acquireRuntimeCapabilityCatalog(f.connections, undefined, reuse);
+    expect(f.listings()).toBe(2);
+    const admission = vi
+      .spyOn(schemaBoundary, 'admit')
+      .mockRejectedValueOnce(new SchemaBoundaryError('schema_evaluation_timeout', true));
+    const partial = await acquireRuntimeCapabilityCatalog(f.connections, undefined, { ...reuse, refresh: true });
+    expect(partial.capabilityMeta?.tools).toBeDefined();
+    admission.mockRestore();
+    expect((await acquireRuntimeCapabilityCatalog(f.connections, undefined, reuse)).capabilityMeta).toBeUndefined();
+  });
+
+  it('evicts pending template-session work without reviving its route', async () => {
+    const f = fixture();
+    f.request.mockImplementationOnce(() => new Promise(() => {}));
+    const connections = new Map([['backend:instance', f.connection]]);
+    const visibility = createCapabilityVisibility([['backend:instance', 'backend']], 'closed');
+    const pending = acquireRuntimeCapabilityCatalog(connections, visibility, reuse);
+    await vi.waitFor(() => expect(f.listings()).toBe(1));
+    evictRuntimeCapabilityCatalogSession(connections, 'closed');
+    await expect(pending).rejects.toThrow();
+  });
+
+  it('disables unreliable reuse at zero maximum age', async () => {
+    const manager = AgentConfigManager.getInstance();
+    const original = manager.get('catalogMaxAgeMs');
+    manager.updateConfig({ catalogMaxAgeMs: 0 });
+    try {
+      const f = fixture(false);
+      await acquireRuntimeCapabilityCatalog(f.connections, undefined, reuse);
+      await acquireRuntimeCapabilityCatalog(f.connections, undefined, reuse);
+      expect(f.listings()).toBe(2);
+    } finally {
+      manager.updateConfig({ catalogMaxAgeMs: original });
+    }
+  });
+
+  it('invalidates another visibility scope after explicit refresh observes a changed schema', async () => {
+    const f = fixture();
+    const a = createCapabilityVisibility([['backend', 'backend']], 'A', { filter: 'a' });
+    const b = createCapabilityVisibility([['backend', 'backend']], 'B', { filter: 'b' });
+    const first = await acquireRuntimeCapabilityCatalog(f.connections, a, reuse);
+    const prepared = await first.prepareToolCall('backend_1mcp_echo', {});
+    f.replaceTools([tool('replacement')]);
+    await acquireRuntimeCapabilityCatalog(f.connections, b, { ...reuse, refresh: true });
+    expect(first.isCurrent()).toBe(false);
+    expect(() => prepared.assertCurrent()).toThrow('schema_invalid');
+    const current = await acquireRuntimeCapabilityCatalog(f.connections, a, reuse);
+    expect(current.resolve('tools', 'backend_1mcp_echo')).toBeUndefined();
+    expect(f.listings()).toBe(2);
+  });
+
+  it('never returns or publishes an older invocation acquisition after a newer refresh', async () => {
+    const f = fixture();
+    let finish!: (value: unknown) => void;
+    f.request.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+    );
+    const older = acquireRuntimeCapabilityCatalog(f.connections, undefined, reuse);
+    const rejected = expect(older).rejects.toBeInstanceOf(RuntimeCatalogBackendChangedError);
+    await vi.waitFor(() => expect(f.listings()).toBe(1));
+    f.replaceTools([tool('replacement')]);
+    const newer = await acquireRuntimeCapabilityCatalog(f.connections, undefined, { ...reuse, refresh: true });
+    finish({ tools: [tool('obsolete')] });
+    await rejected;
+    const cached = await acquireRuntimeCapabilityCatalog(f.connections, undefined, reuse);
+    expect(cached.generation).toBe(newer.generation);
+    expect(cached.resolve('tools', 'backend_1mcp_obsolete')).toBeUndefined();
+  });
+
+  it('keeps a valid inventory larger than the retained-source limit usable', async () => {
+    const fixtures = Array.from({ length: 257 }, () => fixture());
+    for (const f of fixtures) f.replaceTools([]);
+    const connections = new Map(fixtures.map((f, index) => [`backend-${index}`, f.connection]));
+    const first = await acquireRuntimeCapabilityCatalog(connections, undefined, reuse);
+    expect(first.connections.size).toBe(257);
+    expect(first.isCurrent()).toBe(true);
+    expect((await acquireRuntimeCapabilityCatalog(connections, undefined, reuse)).generation).toBe(first.generation);
+    expect(fixtures.every((f) => f.listings() === 1)).toBe(true);
+  });
+});

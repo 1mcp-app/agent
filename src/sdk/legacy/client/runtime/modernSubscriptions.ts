@@ -1,7 +1,8 @@
 import type { Client } from '@modelcontextprotocol/client';
 
-import { BackendSleepAdapter } from '@src/core/server/backendSleepAdapter.js';
+import { BackendSleepAdapter, unwrapBackendSleepAdapter } from '@src/core/server/backendSleepAdapter.js';
 import type { OutboundConnection } from '@src/core/types/client.js';
+import { reportCatalogCoverageRestored } from '@src/sdk/contracts/catalogCoverageInvalidation.js';
 import { OneMcpProtocolError } from '@src/sdk/contracts/index.js';
 
 import type { AuthProviderTransport } from './legacyTransport.js';
@@ -111,6 +112,15 @@ export function applyModernCatalogCoverage(
     if (!capability || typeof capability !== 'object' || Array.isArray(capability)) continue;
     capabilities[kind] = { ...capability, listChanged: false };
   }
+  const catalogKinds = ['tools', 'resources', 'prompts'] as const;
+  const covered = catalogKinds.some((kind) => honored[`${kind}ListChanged`] === true);
+  const fullyCovered = catalogKinds.every((kind) => {
+    const capability = capabilities[kind];
+    if (!capability || typeof capability !== 'object' || Array.isArray(capability)) return true;
+    if (capability.listChanged !== true) return true;
+    return requested[`${kind}ListChanged`] === true && honored[`${kind}ListChanged`] === true;
+  });
+  if (covered && fullyCovered) reportCatalogCoverageRestored(unwrapBackendSleepAdapter(adapter));
   connection.capabilities = capabilities;
 }
 

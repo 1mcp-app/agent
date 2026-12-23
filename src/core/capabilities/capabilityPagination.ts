@@ -178,6 +178,7 @@ interface CapabilityPaginationCursor {
 interface RuntimePaginationState {
   nonce: string;
   generation: Record<CapabilityKind, number>;
+  catalogEpoch: number;
   signature: Partial<Record<CapabilityKind, string>>;
 }
 
@@ -237,6 +238,7 @@ function getRuntimeState(connections: OutboundConnections): RuntimePaginationSta
   if (!state) {
     state = {
       nonce: randomUUID(),
+      catalogEpoch: 1,
       generation: { tools: 1, resources: 1, resourceTemplates: 1, prompts: 1 },
       signature: {},
     };
@@ -251,10 +253,17 @@ export function getCapabilityPaginationGeneration(connections: OutboundConnectio
   return `${state.nonce}:${state.generation[kind]}`;
 }
 
+/** Backend notification/preparation epoch, independent of pagination projection signatures. */
+export function getCapabilitySourceGeneration(connections: OutboundConnections): string {
+  const state = getRuntimeState(connections);
+  return `${state.nonce}:${state.catalogEpoch}`;
+}
+
 /** Invalidate outstanding cursors for one capability collection. */
 export function advanceCapabilityPaginationGeneration(connections: OutboundConnections, kind: CapabilityKind): void {
   const state = getRuntimeState(connections);
   state.generation[kind] += 1;
+  state.catalogEpoch += 1;
   pruneCursorStore(state);
 }
 

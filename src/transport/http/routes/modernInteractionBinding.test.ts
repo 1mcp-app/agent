@@ -1,5 +1,6 @@
 import { createMockOutboundConnection } from '@test/unit-utils/MockFactories.js';
 
+import { notifyBackendCapabilityChanges } from '@src/core/capabilities/capabilityPagination.js';
 import { bindResourceRouteOwner, createResourceRouteOwner } from '@src/core/capabilities/capabilityVisibility.js';
 import { acquireRuntimeCapabilityCatalog } from '@src/core/capabilities/runtimeCapabilityCatalog.js';
 import { resolveCapabilityVisibility } from '@src/core/protocol/requestHandlerUtils.js';
@@ -185,9 +186,10 @@ describe('modern interaction route binding', () => {
   });
 
   it('invalidates changed schemas, replaced providers, grants, and capabilities', async () => {
-    const { bind, tools, connections } = fixture();
+    const { bind, tools, connections, connection } = fixture();
     const first = await bind();
     tools[0].description = 'changed';
+    await notifyBackendCapabilityChanges(connection, ['tools/list']);
     expect((await bind())?.generation).not.toBe(first?.generation);
     expect((await bind({ ...auth, token: 'different-grant' }))?.principal).not.toBe(first?.principal);
     expect((await bind(auth, {}))?.request).not.toBe(first?.request);

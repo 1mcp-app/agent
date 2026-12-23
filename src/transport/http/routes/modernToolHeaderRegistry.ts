@@ -7,7 +7,10 @@ import {
   unregisterCapabilityPaginationConnections,
 } from '@src/core/capabilities/capabilityPagination.js';
 import { InternalCapabilitiesProvider } from '@src/core/capabilities/internalCapabilitiesProvider.js';
-import { acquireRuntimeCapabilityCatalog } from '@src/core/capabilities/runtimeCapabilityCatalog.js';
+import {
+  acquireRuntimeCapabilityCatalog,
+  RuntimeCatalogBackendChangedError,
+} from '@src/core/capabilities/runtimeCapabilityCatalog.js';
 import { FilteringService } from '@src/core/filtering/filteringService.js';
 import { filterConnectionsForSession, resolveCapabilityVisibility } from '@src/core/protocol/requestHandlerUtils.js';
 import type { ServerManager } from '@src/core/server/serverManager.js';
@@ -80,16 +83,25 @@ export async function resolveModernToolHeaderRegistry(
     const acquisitionVisibility = toolListContinuation
       ? { ...visibility, serverCandidates: new Map<string, string>() }
       : visibility;
-    const snapshot = await acquireRuntimeCapabilityCatalog(connections, acquisitionVisibility, {
-      serverConfigs,
-      signal,
-      internalTools: lazy
-        ? internalTools.filter((tool) => !['tool_list', 'tool_schema', 'tool_invoke'].includes(tool.name))
-        : internalTools,
-      unprefixedTools: metaTools,
-    });
-    const selected = snapshot.resolve('tools', name);
-    const definition = snapshot.getToolDefinition(name);
+    const { selected, definition } = await (async () => {
+      try {
+        const snapshot = await acquireRuntimeCapabilityCatalog(connections, acquisitionVisibility, {
+          serverConfigs,
+          signal,
+          reuse: name !== 'tool_list',
+          internalTools: lazy
+            ? internalTools.filter((tool) => !['tool_list', 'tool_schema', 'tool_invoke'].includes(tool.name))
+            : internalTools,
+          unprefixedTools: metaTools,
+        });
+        return { selected: snapshot.resolve('tools', name), definition: snapshot.getToolDefinition(name) };
+      } catch (error) {
+        // A notification during acquisition cannot authorize newly discovered
+        // declarations. Let the owned dispatch gate retain its InvalidParams error.
+        if (error instanceof RuntimeCatalogBackendChangedError) return {};
+        throw error;
+      }
+    })();
     if (!selected || !definition)
       return {
         headerTool: undefined,
