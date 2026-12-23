@@ -42,7 +42,17 @@ describe('release-pipeline workflow', () => {
       }
     }
 
+    const docker = parse(fs.readFileSync('.github/workflows/build-docker-images.yml', 'utf8'));
+    const build = docker.jobs.docker.steps.find((step: { uses?: string }) =>
+      step.uses?.startsWith('docker/build-push-action@'),
+    );
+    expect(build.env.DOCKER_BUILD_RECORD_UPLOAD).toBe('false');
     const temporary = [
+      'cli-artifact-windows-acceptance',
+      'product-usage-windows-acceptance',
+      'windows-installer-powershell-abc',
+      'windows-installer-pwsh-abc',
+      ...[1, 2, 3, 4].map((shard) => `e2e-timings-shard-${shard}-abc`),
       'npm-candidate',
       'release-gates',
       'release-summary',
@@ -53,13 +63,20 @@ describe('release-pipeline workflow', () => {
       'docker-extended-amd64',
       'docker-extended-arm64',
     ];
-    const artifacts = [...temporary, '1mcp-linux-x64', '1mcp-win32-x64.exe', 'docker-unknown'];
+    const artifacts = [
+      ...temporary,
+      '1mcp-linux-x64',
+      '1mcp-win32-x64.exe',
+      'docker-unknown',
+      'e2e-timings-shard-1-other',
+    ];
     const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'release-cleanup-'));
     try {
       const mock = `
         gh() {
           if [[ "$1 $2 $3" == "api --paginate repos/example/agent/actions/runs/123/artifacts?per_page=100" ]]; then
-            echo "$ARTIFACTS"
+            [[ "$4" == "--jq" ]]
+            jq -r "$5" <<< "$ARTIFACTS"
           else
             echo "$*"
           fi
@@ -71,7 +88,14 @@ describe('release-pipeline workflow', () => {
         env: {
           GITHUB_REPOSITORY: 'example/agent',
           GITHUB_RUN_ID: '123',
-          ARTIFACTS: artifacts.map((name, i) => `${i + 1}\t${name}`).join('\n'),
+          PATH: process.env.PATH,
+          GITHUB_SHA: 'abc',
+          ARTIFACTS: JSON.stringify({
+            artifacts: [
+              ...artifacts.map((name, i) => ({ id: i + 1, name, expired: false })),
+              { id: 999, name: 'release-summary', expired: true },
+            ],
+          }),
         },
       });
       expect(calls.trim().split('\n')).toEqual(

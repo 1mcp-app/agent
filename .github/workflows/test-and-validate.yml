@@ -156,7 +156,7 @@ jobs:
         run: pnpm test:e2e:shardable --shard="$MATRIX_SHARD/$E2E_SHARD_COUNT" --reporter=minimal --reporter=json --outputFile.json=".tmp/e2e-shard-$MATRIX_SHARD.json"
 
       - name: Upload E2E timing report
-        if: ${{ !cancelled() && (!inputs.release_gate || failure()) }}
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v7
         with:
           name: e2e-timings-shard-${{ matrix.shard }}-${{ github.sha }}
@@ -333,7 +333,7 @@ jobs:
           & powershell -NoProfile -NonInteractive -File ./scripts/test-install-windows-task-xml.ps1 -OutputPath .tmp/windows-installer-powershell.xml
           exit $LASTEXITCODE
       - name: Upload exported Windows task configuration (powershell)
-        if: ${{ !cancelled() && (!inputs.release_gate || failure()) && steps.export-powershell.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.export-powershell.outcome == 'success' }}
         uses: actions/upload-artifact@v6
         with:
           name: windows-installer-powershell-${{ github.sha }}
@@ -353,7 +353,7 @@ jobs:
           & pwsh -NoProfile -NonInteractive -File ./scripts/test-install-windows-task-xml.ps1 -OutputPath .tmp/windows-installer-pwsh.xml
           exit $LASTEXITCODE
       - name: Upload exported Windows task configuration (pwsh)
-        if: ${{ !cancelled() && (!inputs.release_gate || failure()) && steps.export-pwsh.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.export-pwsh.outcome == 'success' }}
         uses: actions/upload-artifact@v6
         with:
           name: windows-installer-pwsh-${{ github.sha }}
