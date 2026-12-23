@@ -23,13 +23,14 @@ export interface CapturedSourcePages {
   kind: CapabilityKind;
   pages: Map<string | undefined, CapabilityPage<unknown>>;
   error?: unknown;
+  pageBytes: Map<string | undefined, number>;
 }
 export interface CapturedCapabilitySource {
   pages: CapturedSourcePages[];
   expiresAt: number;
   bytes: number;
   isCurrent(): boolean;
-  isDataCurrent(): boolean;
+  isDataCurrent(kind?: CapabilityKind): boolean;
   observe(): void;
 }
 interface RetainedSource {
@@ -41,6 +42,7 @@ interface RetainedSource {
   pending?: Promise<CapturedCapabilitySource>;
   controller: AbortController;
   waiters: number;
+  expiresAt: number;
 }
 interface SourceCache {
   entries: Map<string, RetainedSource>;
@@ -116,6 +118,35 @@ export function releaseCapabilitySources(connections: OutboundConnections): void
   caches.delete(connections);
 }
 
+/** The freshness window starts before collection, including time spent awaiting other kinds. */
+export function capabilitySourceExpiresAt(connection: OutboundConnection, collectedAt: number): number {
+  const adapter = unwrapBackendSleepAdapter(connection.adapter);
+  const reliable =
+    !hasLostCatalogCoverage(adapter) &&
+    (['tools', 'resources', 'prompts'] as const).every((kind) => {
+      const capability = connection.capabilities?.[kind];
+      if (!capability) return true;
+      if (typeof capability !== 'object' || Array.isArray(capability) || capability.listChanged !== true) return false;
+      return adapter.protocol?.era !== 'modern' || hasConfirmedCatalogCoverage(adapter, kind);
+    });
+  return reliable ? Infinity : collectedAt + AgentConfigManager.getInstance().get('catalogMaxAgeMs');
+}
+
+// Keep only fingerprints in a retained snapshot fence, not the raw pages of an
+// over-budget source that the aggregate intentionally withheld.
+function sourceDataFence(
+  connection: OutboundConnection,
+  inventoryId: number,
+  contents: ReadonlyMap<CapabilityKind, string>,
+) {
+  return (kind?: CapabilityKind) =>
+    [...contents].every(([observedKind, fingerprint]) => {
+      if (kind && kind !== observedKind) return true;
+      const observed = observedInventories.get(connection)?.[observedKind];
+      return !observed || observed.id <= inventoryId || observed.contents === fingerprint;
+    });
+}
+
 /** Share only complete backend inventories, never request visibility or access decisions. */
 export async function acquireCapabilitySource(
   connections: OutboundConnections,
@@ -134,9 +165,9 @@ export async function acquireCapabilitySource(
   const previous = cache.entries.get(key);
   if (previous?.configuration === configuration && previous.isCurrent()) {
     // Explicit refresh also supersedes pending work; ordinary callers share it.
-    if (!refresh && previous.pending && !previous.controller.signal.aborted)
+    if (!refresh && previous.pending && !previous.controller.signal.aborted && Date.now() < previous.expiresAt)
       return joinSource(previous, previous.pending, signal);
-    if (!refresh && previous.result && Date.now() < previous.result.expiresAt) {
+    if (!refresh && previous.result && previous.result.isDataCurrent() && Date.now() < previous.result.expiresAt) {
       cache.entries.delete(key);
       cache.entries.set(key, previous);
       return previous.result;
@@ -155,6 +186,7 @@ export async function acquireCapabilitySource(
   const entry: RetainedSource = {
     controller: new AbortController(),
     waiters: 0,
+    expiresAt: capabilitySourceExpiresAt(connection, Date.now()),
     connection,
     configuration,
     observation,
@@ -166,19 +198,7 @@ export async function acquireCapabilitySource(
       stamp === sourceStamp(observation, connection),
   };
   cache.entries.set(key, entry);
-  // Age is measured from the beginning of collection and never extended by a hit.
-  const collectedAt = Date.now();
   const inventoryId = nextInventory++;
-  const maxAge = AgentConfigManager.getInstance().get('catalogMaxAgeMs');
-  const reliable =
-    !hasLostCatalogCoverage(physicalAdapter) &&
-    ['tools', 'resources', 'prompts'].every((kind) => {
-      const capability = connection.capabilities?.[kind as 'tools' | 'resources' | 'prompts'];
-      if (!capability) return true;
-      if (typeof capability !== 'object' || Array.isArray(capability) || capability.listChanged !== true) return false;
-      if (physicalAdapter.protocol?.era !== 'modern') return true;
-      return hasConfirmedCatalogCoverage(physicalAdapter, kind as 'tools' | 'resources' | 'prompts');
-    });
   entry.pending = (async () => {
     let count = 0;
     let bytes = 0;
@@ -192,7 +212,11 @@ export async function acquireCapabilitySource(
           return [];
         return [
           (async (): Promise<CapturedSourcePages> => {
-            const provider: CapturedSourcePages = { kind: kind as CapabilityKind, pages: new Map() };
+            const provider: CapturedSourcePages = {
+              kind: kind as CapabilityKind,
+              pages: new Map(),
+              pageBytes: new Map(),
+            };
             let cursor: string | undefined;
             const seen = new Set<string>();
             try {
@@ -251,16 +275,14 @@ export async function acquireCapabilitySource(
           .digest('hex'),
       ]),
     );
-    const retainedBytes = pages.reduce(
-      (total, provider) =>
-        total +
-        [...provider.pages.values()].reduce(
-          (bytes, page) =>
-            bytes + Buffer.byteLength(JSON.stringify(page.items)) + Buffer.byteLength(page.nextCursor ?? ''),
-          0,
-        ),
-      0,
-    );
+    let retainedBytes = 0;
+    for (const provider of pages) {
+      for (const [cursor, page] of provider.pages) {
+        const cost = Buffer.byteLength(JSON.stringify(page.items)) + Buffer.byteLength(page.nextCursor ?? '');
+        provider.pageBytes.set(cursor, cost);
+        retainedBytes += cost;
+      }
+    }
     const result: CapturedCapabilitySource = {
       observe() {
         let observed = observedInventories.get(connection);
@@ -277,14 +299,10 @@ export async function acquireCapabilitySource(
             observed[provider.kind] = { id: inventoryId, contents: contents.get(provider.kind)! };
         }
       },
-      isDataCurrent: () =>
-        pages.every((provider) => {
-          const observed = observedInventories.get(connection)?.[provider.kind];
-          return !observed || observed.id <= inventoryId || observed.contents === contents.get(provider.kind);
-        }),
+      isDataCurrent: sourceDataFence(connection, inventoryId, contents),
       pages,
       bytes: retainedBytes,
-      expiresAt: reliable ? Infinity : collectedAt + maxAge,
+      expiresAt: entry.expiresAt,
       isCurrent: entry.isCurrent,
     };
     if (cache.entries.get(key) === entry && entry.isCurrent() && !pages.some((page) => page.error)) {

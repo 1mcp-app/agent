@@ -29,6 +29,7 @@ import {
   compareCodePoints,
   createCapabilityPartialMeta,
   getCapabilityPaginationGeneration,
+  getCapabilityProviderGeneration,
   getCapabilitySourceGeneration,
   registerCapabilityPaginationNotifications,
   unregisterCapabilityPaginationConnections,
@@ -51,7 +52,12 @@ import {
   publishCompleteConfiguredToolTargetSnapshots,
   publishConfiguredToolSnapshot,
 } from './configuredToolSnapshot.js';
-import { acquireCapabilitySource, releaseCapabilitySources, waitForCatalogWork } from './runtimeCapabilitySources.js';
+import {
+  acquireCapabilitySource,
+  capabilitySourceExpiresAt,
+  releaseCapabilitySources,
+  waitForCatalogWork,
+} from './runtimeCapabilitySources.js';
 
 /** Only backend replacement is eligible for the aggregate's single collection retry. */
 export class RuntimeCatalogBackendChangedError extends Error {
@@ -123,6 +129,8 @@ export interface RuntimeCapabilitySnapshot {
   getToolDefinition(identity: string): { tool: Record<string, unknown>; assertCurrent(): void } | undefined;
   readonly connections: ReadonlyMap<string, OutboundConnection>;
   isCurrent(): boolean;
+  /** Scope and selected-provider currency, independent of sibling backends. */
+  isProviderCurrent(connectionKey: string, kind: CapabilityKind): boolean;
   /** Whether a captured backend failed to enumerate this kind, leaving the snapshot partial. */
   hasFailedSources(kind: CapabilityKind): boolean;
   /** Issue an owner- or session-scoped, backend-bound route for a resource absent from discovery. */
@@ -182,7 +190,7 @@ interface RuntimeState {
 }
 const catalogWorkOwners = new WeakMap<
   Promise<RuntimeCapabilitySnapshot>,
-  { controller: AbortController; waiters: number; settled: boolean }
+  { controller: AbortController; waiters: number; settled: boolean; joinUntil: number }
 >();
 const states = new WeakMap<OutboundConnections, RuntimeState>();
 const issuedResourceEntries = new WeakSet<CatalogEntry>();
@@ -425,7 +433,17 @@ async function collectRuntimeCapabilityCatalog(
       if (!ownership.waiters && !ownership.settled) await pending.catch(() => undefined);
     }
   };
-  if (!refresh && currentScope.pending && !currentScope.controller?.signal.aborted) return join(currentScope.pending);
+  if (
+    !refresh &&
+    currentScope.pending &&
+    !currentScope.controller?.signal.aborted &&
+    Date.now() < (catalogWorkOwners.get(currentScope.pending)?.joinUntil ?? 0)
+  )
+    return join(currentScope.pending);
+  let joinUntil = Infinity;
+  const acquisitionStartedAt = Date.now();
+  for (const connection of captured.values())
+    joinUntil = Math.min(joinUntil, capabilitySourceExpiresAt(connection, acquisitionStartedAt));
   const controller = new AbortController();
   currentScope.controller = controller;
   currentScope.controllers.add(controller);
@@ -484,9 +502,55 @@ async function collectRuntimeCapabilityCatalog(
       }
       return true;
     };
-    const sourceFences: (() => boolean)[] = [];
+    const providerEpochs = new Map<string, ReadonlyMap<CapabilityKind, number>>();
+    const providerMetadata = new Map<string, string>();
+    const providerStamp = (key: string, connection: OutboundConnection) =>
+      JSON.stringify([
+        connection.capabilities,
+        connection.tags,
+        getCatalogCoverageRevision(physicalAdapters.get(key)!),
+      ]);
+    for (const [key, connection] of captured) {
+      providerEpochs.set(
+        key,
+        new Map(
+          (Object.keys(METHODS) as CapabilityKind[]).map((kind) => [
+            kind,
+            getCapabilityProviderGeneration(connection, kind),
+          ]),
+        ),
+      );
+      providerMetadata.set(key, providerStamp(key, connection));
+    }
+    const sourceFences = new Map<string, (kind?: CapabilityKind) => boolean>();
+    const isProviderRouteCurrent = (key: string, kind: CapabilityKind) => {
+      if (!isScopeCurrent()) return false;
+      const connection = captured.get(key);
+      if (
+        !connection ||
+        connections.get(key) !== connection ||
+        connection.adapter !== capturedAdapters.get(key) ||
+        !isBackendDiscoverable(connection) ||
+        providerMetadata.get(key) !== providerStamp(key, connection)
+      )
+        return false;
+      const current = unwrapBackendSleepAdapter(connection.adapter);
+      if (current !== physicalAdapters.get(key) && hasLostCatalogCoverage(current)) return false;
+      const kinds = kind === 'resources' ? (['resources', 'resourceTemplates'] as const) : [kind];
+      return kinds.every(
+        (collection) =>
+          providerEpochs.get(key)?.get(collection) === getCapabilityProviderGeneration(connection, collection),
+      );
+    };
+    const isProviderCurrent = (key: string, kind: CapabilityKind) =>
+      isProviderRouteCurrent(key, kind) &&
+      (sourceFences.get(key)?.(kind) ?? true) &&
+      (kind !== 'resources' || (sourceFences.get(key)?.('resourceTemplates') ?? true));
     const isCurrent = () =>
-      isScopeCurrent() && isBackendCurrent() && isObservationCurrent() && sourceFences.every((current) => current());
+      isScopeCurrent() &&
+      isBackendCurrent() &&
+      isObservationCurrent() &&
+      Array.from(sourceFences.values()).every((current) => current());
     const assertCurrent = () => {
       // A torn-down session must stay torn down; only backend replacement is retryable.
       if (!isScopeCurrent()) throw new RuntimeCatalogScopeEvictedError();
@@ -498,42 +562,77 @@ async function collectRuntimeCapabilityCatalog(
     let capturedBytes = 0;
     let reusableUntil = Infinity;
     const pendingSources = [...captured];
+    const collectedProviders = new Set<string>();
+    const budgetController = new AbortController();
+    const collectionSignal = AbortSignal.any([signal, budgetController.signal]);
+    const capacityError = new Error('Capability snapshot capacity exceeded');
+    let budgetExceeded = false;
     let sourceIndex = 0;
     await Promise.all(
       Array.from({ length: Math.min(32, pendingSources.length) }, async () => {
-        while (sourceIndex < pendingSources.length) {
+        while (!budgetExceeded && sourceIndex < pendingSources.length) {
           const [key, connection] = pendingSources[sourceIndex++];
           const server = visibility?.serverCandidates.get(key) ?? connection.name ?? key;
-          const source = await waitForCatalogWork(
-            acquireCapabilitySource(
-              connections,
-              key,
-              connection,
-              JSON.stringify(options.serverConfigs?.[server] ?? null),
-              refresh,
-              signal,
-            ),
-            signal,
-          );
+          let source: Awaited<ReturnType<typeof acquireCapabilitySource>>;
+          try {
+            source = await waitForCatalogWork(
+              acquireCapabilitySource(
+                connections,
+                key,
+                connection,
+                JSON.stringify(options.serverConfigs?.[server] ?? null),
+                refresh,
+                collectionSignal,
+              ),
+              collectionSignal,
+            );
+          } catch (error) {
+            signal.throwIfAborted();
+            if (budgetExceeded) return;
+            throw error;
+          }
           signal.throwIfAborted();
+          if (budgetExceeded) return;
           source.observe();
-          sourceFences.push(source.isDataCurrent);
+          sourceFences.set(key, source.isDataCurrent);
           reusableUntil = Math.min(reusableUntil, source.expiresAt);
-          capturedBytes += source.bytes;
           for (const raw of source.pages) {
-            const provider: SourcePages = { ...raw, key, server, pages: new Map(raw.pages) };
+            const provider: SourcePages = { kind: raw.kind, error: raw.error, key, server, pages: new Map() };
             sourcePages.push(provider);
-            for (const page of provider.pages.values()) {
+            collectedProviders.add(JSON.stringify([key, raw.kind]));
+            for (const [cursor, page] of raw.pages) {
+              const bytes = raw.pageBytes.get(cursor)!;
+              if (capturedItems + page.items.length > 100000 || capturedBytes + bytes > 32 * 1024 * 1024) {
+                provider.error = capacityError;
+                const last = [...provider.pages.values()].at(-1);
+                if (last) last.nextCursor = undefined;
+                budgetExceeded = true;
+                // Stop only this build's waits; a source shared by another scope
+                // keeps its own remaining callers. Retained healthy pages survive.
+                budgetController.abort(capacityError);
+                break;
+              }
               capturedItems += page.items.length;
+              capturedBytes += bytes;
+              provider.pages.set(cursor, { ...page });
               for (const object of page.items)
                 sources.push({ kind: provider.kind, server, connectionKey: key, object });
             }
+            if (budgetExceeded) break;
           }
-          if (capturedItems > 100000 || capturedBytes > 32 * 1024 * 1024)
-            throw new Error('Capability snapshot capacity exceeded');
         }
       }),
     );
+    if (budgetExceeded) {
+      for (const [key, connection] of captured) {
+        const server = visibility?.serverCandidates.get(key) ?? connection.name ?? key;
+        for (const kind of Object.keys(METHODS) as CapabilityKind[]) {
+          if (!connection.capabilities?.[kind === 'resourceTemplates' ? 'resources' : kind]) continue;
+          if (collectedProviders.has(JSON.stringify([key, kind]))) continue;
+          sourcePages.push({ kind, key, server, pages: new Map(), error: capacityError });
+        }
+      }
+    }
 
     signal?.throwIfAborted();
     for (const kind of Object.keys(METHODS) as CapabilityKind[]) {
@@ -766,7 +865,10 @@ async function collectRuntimeCapabilityCatalog(
           const contract = schemaContracts.get(routeKey);
           if (!contract) throw new SchemaBoundaryError('schema_invalid');
           const assertContractCurrent = () => {
-            assertCurrent();
+            if (!resolved.connection) assertCurrent();
+            if (!isScopeCurrent()) throw new RuntimeCatalogScopeEvictedError();
+            if (resolved.connection && !isProviderRouteCurrent(resolved.entry.route.connectionKey, 'tools'))
+              throw new RuntimeCatalogBackendChangedError();
             // Admission outcomes invalidate routes even when a newer pending read suppresses publication.
             const failure = scopedState.admissionOutcomes.get(routeKey)?.error;
             if (failure) throw new SchemaBoundaryError(failure.code, failure.retryable, failure.phase);
@@ -774,18 +876,19 @@ async function collectRuntimeCapabilityCatalog(
             // admission that fails. Starting an otherwise identical read does not.
             if (scopedState.observedTools?.fingerprints.get(routeKey) !== sourceFingerprints.get(routeKey))
               throw new SchemaBoundaryError('schema_invalid');
-            if (!sourceFences.every((current) => current())) throw new SchemaBoundaryError('schema_invalid');
+            if (sourceFences.get(resolved.entry.route.connectionKey)?.('tools') === false)
+              throw new SchemaBoundaryError('schema_invalid');
             const latestSnapshot = scopedState.snapshot;
             // A newer pending read can suppress this acquisition's publication. Its
             // previous published inventory may still be empty or hold an older schema.
             // Current observations and admission failures above still fence every read.
             if (latestSnapshot && latestSnapshot.generation.id >= started) {
-              const latest = latestSnapshot.resolve('tools', identity);
+              const latest = latestSnapshot.generation.resolve('tools', identity);
               if (
                 !latest ||
-                latest.connection !== resolved.connection ||
-                !isDeepStrictEqual(latest.entry.route, resolved.entry.route) ||
-                !isDeepStrictEqual(latest.entry.sourceObject, resolved.entry.sourceObject)
+                latestSnapshot.connections.get(latest.route.connectionKey) !== resolved.connection ||
+                !isDeepStrictEqual(latest.route, resolved.entry.route) ||
+                !isDeepStrictEqual(latest.sourceObject, resolved.entry.sourceObject)
               )
                 throw new SchemaBoundaryError('schema_invalid');
             }
@@ -819,6 +922,7 @@ async function collectRuntimeCapabilityCatalog(
         },
         connections: readonlyConnections(captured),
         isCurrent,
+        isProviderCurrent,
         hasFailedSources(kind: CapabilityKind) {
           return sourcePages.some((provider) => provider.kind === kind && provider.error !== undefined);
         },
@@ -1066,7 +1170,7 @@ async function collectRuntimeCapabilityCatalog(
     throw error;
   });
   currentScope.pending = pending;
-  const ownership = { controller, waiters: 0, settled: false };
+  const ownership = { controller, waiters: 0, settled: false, joinUntil };
   catalogWorkOwners.set(pending, ownership);
   void pending
     .finally(() => {

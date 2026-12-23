@@ -181,7 +181,7 @@ export async function createModernInteractionBinding(
           ? selected.upstreamIdentity
           : entry.route.upstreamIdentity,
       isCurrent: () =>
-        snapshot.isCurrent() &&
+        snapshot.isProviderCurrent(entry.route.connectionKey, kind) &&
         manager.getClients().get(entry.route.connectionKey) === connection &&
         connection.adapter === adapter &&
         generation() === binding.generation,

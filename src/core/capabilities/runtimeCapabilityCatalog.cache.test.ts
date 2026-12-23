@@ -320,7 +320,7 @@ describe('runtime catalog reuse', () => {
   });
 
   it.each([false, true])(
-    'cancels failed-build sibling work without canceling another scope, shared=%s',
+    'retains a bounded partial catalog and cancels excess source work, shared=%s',
     async (shared) => {
       const f = fixture();
       let finish!: (value: unknown) => void;
@@ -356,9 +356,9 @@ describe('runtime catalog reuse', () => {
             reuse,
           )
         : undefined;
-      await expect(acquireRuntimeCapabilityCatalog(connections, undefined, reuse)).rejects.toThrow(
-        'Capability snapshot capacity exceeded',
-      );
+      const partial = await acquireRuntimeCapabilityCatalog(connections, undefined, reuse);
+      expect(partial.capabilityMeta?.resources).toBeDefined();
+      expect(partial.generation.entries.filter((entry) => entry.route.kind === 'resources')).toHaveLength(60000);
       expect(f.connection.adapter.cancel).toHaveBeenCalledTimes(shared ? 0 : 1);
       if (other) {
         finish({ tools: [tool('echo')] });
@@ -459,5 +459,88 @@ describe('runtime catalog reuse', () => {
       for (const controller of controllers) controller.abort();
       await Promise.allSettled(work);
     }
+  });
+
+  it.each([0, 1000])('does not join expired aggregate or source discovery with maxAge=%s', async (maxAge) => {
+    const config = AgentConfigManager.getInstance();
+    const previous = config.get('catalogMaxAgeMs');
+    config.updateConfig({ catalogMaxAgeMs: maxAge });
+    try {
+      for (const separateScope of [false, true]) {
+        const f = fixture(false);
+        f.connection.capabilities = { tools: {}, prompts: {} };
+        const now = vi.spyOn(Date, 'now').mockReturnValue(1000);
+        let release!: (value: unknown) => void;
+        let reads = 0;
+        f.request.mockImplementation(async ({ method }) => {
+          if (method === 'tools/list') return { tools: [tool(++reads === 1 ? 'old' : 'current')] };
+          if (reads === 1)
+            return new Promise((resolve) => {
+              release = resolve;
+            });
+          return { prompts: [] };
+        });
+        const a = createCapabilityVisibility([['backend', 'backend']], 'A', { filter: 'a' });
+        const b = separateScope ? createCapabilityVisibility([['backend', 'backend']], 'B', { filter: 'b' }) : a;
+        const first = acquireRuntimeCapabilityCatalog(f.connections, a, reuse);
+        const firstDone = first.catch(() => undefined);
+        await vi.waitFor(() => expect(release).toBeDefined());
+        now.mockReturnValue(1000 + maxAge);
+        const second = await acquireRuntimeCapabilityCatalog(f.connections, b, reuse);
+        expect(second.resolve('tools', 'backend_1mcp_current')).toBeDefined();
+        expect(second.resolve('tools', 'backend_1mcp_old')).toBeUndefined();
+        expect(reads).toBe(2);
+        release({ prompts: [] });
+        await firstDone;
+        now.mockRestore();
+      }
+    } finally {
+      config.updateConfig({ catalogMaxAgeMs: previous });
+    }
+  });
+
+  it('recollects a data-stale source shared by separate live connection maps', async () => {
+    const f = fixture();
+    const other = new Map(f.connections);
+    await acquireRuntimeCapabilityCatalog(f.connections, undefined, reuse);
+    f.replaceTools([tool('replacement')]);
+    await acquireRuntimeCapabilityCatalog(other, undefined, { ...reuse, refresh: true });
+    const refreshed = await acquireRuntimeCapabilityCatalog(f.connections, undefined, reuse);
+    expect(refreshed.resolve('tools', 'backend_1mcp_replacement')).toBeDefined();
+    expect(f.listings()).toBe(3);
+    await acquireRuntimeCapabilityCatalog(f.connections, undefined, reuse);
+    expect(f.listings()).toBe(3);
+  });
+
+  it('retains a healthy tool when aggregate cursor bytes exceed the capture budget', async () => {
+    const healthy = fixture();
+    const pending = fixture();
+    pending.request.mockImplementation(() => new Promise(() => {}));
+    const large = (name: string) =>
+      createMockOutboundConnection({
+        name,
+        capabilities: { resources: {} },
+        adapter: {
+          request: vi.fn(async ({ method, params }): Promise<import('@src/sdk/contracts/index.js').JsonValue> => {
+            if (method !== 'resources/list') return { resourceTemplates: [] };
+            await new Promise<void>((resolve) => setImmediate(resolve));
+            const page = Number((params as { cursor?: string } | undefined)?.cursor?.slice(0, 6) ?? 0);
+            return page < 500
+              ? { resources: [], nextCursor: String(page + 1).padStart(6, '0') + 'x'.repeat(65530) }
+              : { resources: [] };
+          }),
+        },
+      });
+    const connections = new Map([
+      ['healthy', healthy.connection],
+      ['large-a', large('a')],
+      ['large-b', large('b')],
+      ['pending', pending.connection],
+    ]);
+    const snapshot = await acquireRuntimeCapabilityCatalog(connections, undefined, reuse);
+    expect(snapshot.capabilityMeta?.resources).toBeDefined();
+    expect(snapshot.getToolDefinition('backend_1mcp_echo')).toBeDefined();
+    expect(pending.connection.adapter.cancel).toHaveBeenCalledOnce();
+    expect(snapshot.generation.entries.filter((entry) => entry.route.kind === 'tools')).toHaveLength(2);
   });
 });
