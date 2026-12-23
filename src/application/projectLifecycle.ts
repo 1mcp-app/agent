@@ -116,6 +116,10 @@ export class ProjectLifecycle {
     try {
       return await this.admitted.run(root, work);
     } finally {
+      // The caller may continue using a binding prepared by a nested admission.
+      if (inherited?.pending) {
+        for (const binding of bindings) inherited.bindings.add(binding);
+      }
       root.pending--;
       if (!root.pending) root.release();
     }
