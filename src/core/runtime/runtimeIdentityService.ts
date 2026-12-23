@@ -57,6 +57,17 @@ export class RuntimeIdentityService {
     return identity;
   }
 
+  /** Recovery must never create or repair an identity for a different scope. */
+  getExistingRuntimeScopeId(): string {
+    const identity = this.readPersistedIdentity();
+    if (!identity) {
+      throw new Error(
+        'Existing Runtime Scope identity is missing or unreadable; select the runtime service configuration directory',
+      );
+    }
+    return identity.runtimeScopeId;
+  }
+
   getRuntimeScopeId(): string {
     return this.getOrCreateRuntimeScopeId();
   }

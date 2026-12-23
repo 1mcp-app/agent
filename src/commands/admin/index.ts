@@ -33,6 +33,31 @@ export function setupAdminCommands(yargs: Argv): Argv {
           },
         )
         .command(
+          'reset-password',
+          'Recover an existing local Admin Account password while the runtime is stopped',
+          (sub) =>
+            sub
+              .fail(() => {
+                throw new Error('Invalid password recovery arguments. Use 1mcp admin reset-password --help.');
+              })
+              .option('username', { describe: 'Existing Admin username', type: 'string' })
+              .option('context', {
+                describe: 'Unsupported: recovery requires a local config directory',
+                type: 'string',
+              })
+              .option('url', { describe: 'Unsupported: recovery is local only', type: 'string' })
+              .option('password', {
+                describe: 'Unsupported: enter the new password at the hidden prompts',
+                type: 'string',
+                hidden: true,
+              })
+              .option('json', { describe: 'Write machine-readable JSON output', type: 'boolean', default: false }),
+          async (argv) => {
+            const { adminResetPasswordCommand } = await import('./resetPassword.js');
+            await runCliCommand(argv as Parameters<typeof adminResetPasswordCommand>[0], adminResetPasswordCommand);
+          },
+        )
+        .command(
           'login',
           'Create a CLI Admin session for a Runtime Target Context',
           (sub) =>
@@ -119,7 +144,7 @@ export function setupAdminCommands(yargs: Argv): Argv {
             await runCliCommand(argv as Parameters<typeof adminLogoutCommand>[0], adminLogoutCommand);
           },
         )
-        .demandCommand(1, 'Specify a subcommand: bootstrap, login, status, or logout');
+        .demandCommand(1, 'Specify a subcommand: bootstrap, reset-password, login, status, or logout');
     },
   );
 }

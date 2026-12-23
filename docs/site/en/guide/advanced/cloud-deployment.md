@@ -102,6 +102,34 @@ ONE_MCP_ADMIN_PASSWORD='use-a-long-random-password' \
 
 Both bootstrap paths create the first account only when no Admin Account exists. Remove the password from service environment after the first successful start.
 
+## Recover Local Admin Access {#recover-local-admin-access}
+
+Use this procedure when you have local write access to the runtime's actual configuration directory and have lost an existing Admin Account password. Check `1mcp admin reset-password --help` first; 0.40.4 and 0.41.0 have no recovery command. Upgrade to a release that includes it. `admin bootstrap` creates only the first account, and changing `ONE_MCP_ADMIN_USERNAME` / `ONE_MCP_ADMIN_PASSWORD` leaves existing credentials unchanged.
+
+1. Find the configuration directory used by the service's launch command or environment. Use the parent directory of its `--config` file, or its `--config-dir` / `ONE_MCP_CONFIG_DIR` value. A Windows service account can have a different default directory from your interactive account; do not guess from your own home directory.
+2. Disable scheduled recovery and automatic restarts, then stop the service and any supervisor or foreground runtime for that directory. For a CLI-managed background runtime, use `1mcp serve --config-dir <directory> --stop`. For an OS service, use its service manager.
+3. In an interactive local terminal, run `1mcp admin reset-password --config-dir <directory> --username <existing-name>`. Enter and confirm a new password of at least 12 characters. The prompts do not echo the password; do not pass it in arguments or pipe it. The command requires no old password or Admin Session.
+4. Restart the runtime through its original service manager and restore the intended automatic restart policy. Log in to `/admin` with the new password, or use `1mcp admin login --context <name> --username <existing-name>` for a target pointing to that runtime. The old password and all previous browser and CLI Admin Sessions for that account must fail.
+
+### Windows PowerShell
+
+Replace the example service name, directory, account and target name with values from the service's actual configuration. Run PowerShell with the filesystem and service permissions needed by your installation. If a scheduled task starts the runtime, disable that task before stopping it and re-enable it only after recovery.
+
+```powershell
+# Inspect the configured launch command; also check the service's environment/wrapper configuration.
+Get-CimInstance Win32_Service -Filter "Name='OneMCP'" | Select-Object Name, PathName, StartName
+$RuntimeConfigDir = 'C:\ProgramData\1mcp'
+Stop-Service -Name 'OneMCP'
+# For CLI-managed background installs instead: 1mcp serve --config-dir $RuntimeConfigDir --stop
+1mcp admin reset-password --config-dir $RuntimeConfigDir --username operator
+if ($LASTEXITCODE -ne 0) { throw 'Recovery failed; resolve the reported error before restarting' }
+Start-Service -Name 'OneMCP'
+1mcp admin login --context local --config-dir $RuntimeConfigDir --username operator
+1mcp admin status --context local --config-dir $RuntimeConfigDir
+```
+
+Recovery refuses remote URLs and named contexts, including `local`; only the subsequent login uses a context. Active or unreadable lifecycle metadata, an unavailable writer lock, unreadable account state, an unknown username, or a disabled account causes recovery to fail without changing credentials. Check the selected directory and permissions; use the supported runtime recovery procedure for stale lifecycle metadata. Do not delete identity files. Recovery never creates or re-enables an account and does not modify OAuth credentials.
+
 ## Admin Session vs OAuth
 
 Admin Session authorization is separate from OAuth/client-token authorization.

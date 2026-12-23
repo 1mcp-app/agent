@@ -10,6 +10,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
 
+import { z } from 'zod';
+
 const scrypt = promisify(scryptCallback);
 
 const ADMIN_STATE_DIR = 'admin';
@@ -290,6 +292,68 @@ export class AdminIdentityService {
       ...state,
       sessions: state.sessions.map((session) => (session.revokedAt ? session : { ...session, revokedAt })),
     });
+  }
+
+  /** The caller must hold exclusive offline Runtime Scope and Admin writer ownership. */
+  async resetPasswordForRecovery(username: string, password: string): Promise<AdminAccount> {
+    const state = this.readState();
+    const accountSchema = z.object({
+      id: z.string().min(1),
+      runtimeScopeId: z.literal(this.runtimeScopeId),
+      username: z.string().min(1),
+      role: z.literal('full-admin'),
+      disabled: z.boolean(),
+      passwordHash: z.string().min(1),
+      createdAt: z.string().datetime(),
+      updatedAt: z.string().datetime(),
+    });
+    const valid = z
+      .object({
+        schemaVersion: z.literal(1),
+        runtimeScopeId: z.literal(this.runtimeScopeId),
+        accounts: z.array(accountSchema),
+        sessions: z.array(
+          z.object({
+            id: z.string().min(1),
+            runtimeScopeId: z.literal(this.runtimeScopeId),
+            accountId: z.string().min(1),
+            tokenHash: z.string().min(1),
+            csrfToken: z.string().min(1),
+            createdAt: z.string().datetime(),
+            expiresAt: z.string().datetime(),
+            revokedAt: z.string().datetime().optional(),
+          }),
+        ),
+      })
+      .safeParse(state);
+    if (!valid.success) {
+      throw new AdminIdentityError(
+        'admin_state_unreadable',
+        'Admin state is invalid; restore a valid backup before recovery',
+      );
+    }
+    if (new Set(state.accounts.map((account) => account.id)).size !== state.accounts.length) {
+      throw new AdminIdentityError(
+        'admin_state_unreadable',
+        'Admin state contains ambiguous account identities; restore a valid backup before recovery',
+      );
+    }
+    const normalized = this.normalizeUsername(username);
+    const matches = state.accounts.filter((candidate) => candidate.username === normalized);
+    if (matches.length !== 1) {
+      throw new AdminIdentityError(
+        'admin_account_not_found',
+        'Existing Admin Account was not uniquely found; check the username and configuration directory',
+      );
+    }
+    const account = matches[0];
+    if (account.disabled) {
+      throw new AdminIdentityError(
+        'admin_account_disabled',
+        'Admin Account is disabled; password recovery cannot re-enable it',
+      );
+    }
+    return this.changePassword(account.id, password);
   }
 
   async changePassword(accountId: string, password: string): Promise<AdminAccount> {

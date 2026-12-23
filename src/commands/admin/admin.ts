@@ -751,7 +751,7 @@ function toAdminSessionReference(value: unknown): AdminSessionReference | undefi
   };
 }
 
-function writeAdminSuccess(
+export function writeAdminSuccess(
   options: AdminJsonOption,
   input: {
     operation: string;

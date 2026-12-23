@@ -5,7 +5,7 @@ description: Manage CLI Admin sessions for Runtime Target Contexts.
 
 # Admin Commands
 
-`admin` manages Admin accounts and CLI Admin sessions for named Runtime Target Contexts. Credential commands require `--context`; `--url` is not supported for Admin credentials.
+`admin` manages local Admin accounts and CLI Admin sessions. `bootstrap` and `reset-password` select a local Runtime Scope through configuration options. `login`, `status` and `logout` require `--context`. Admin credential commands do not support `--url`.
 
 ```bash
 1mcp admin <subcommand> [options]
@@ -18,6 +18,20 @@ description: Manage CLI Admin sessions for Runtime Target Contexts.
 ```
 
 Create the first Admin Account for the selected local Runtime Scope. Both `--username` and `--password` are required. `--json` defaults to `false`.
+
+## reset-password
+
+```bash
+1mcp admin reset-password --config-dir <runtime-config-directory> --username <existing-name> [--json]
+```
+
+Recover an existing, enabled Admin Account with local filesystem access. Select the same Runtime Scope as `serve` using `--config-dir`, `--config`, or the normal configuration environment/defaults. Stop the runtime, its supervisor and automatic restart service first. Recovery holds exclusive runtime and Admin writer ownership; active or ambiguous ownership fails closed.
+
+Enter the new password twice at the hidden terminal prompts (at least 12 characters). An interactive terminal is required, including with `--json`. Password arguments, piped input, `--url`, and all `--context` values are rejected. Cancellation, mismatched or invalid passwords leave credentials unchanged. Missing, unknown, disabled or unreadable accounts are never created, replaced or re-enabled.
+
+A successful reset preserves the account identity and role, other accounts, other Runtime Scopes and OAuth credentials. All prior browser and CLI Admin Sessions for this account are revoked. Restart the runtime, then log in with the new password; the old password and old sessions no longer work. See the [operator recovery procedure](/guide/advanced/cloud-deployment#recover-local-admin-access), including Windows PowerShell.
+
+This command is available in builds whose `1mcp admin reset-password --help` lists it. Versions 0.40.4 and 0.41.0 did not include it; upgrade to a release containing this command before recovery. Bootstrap and changing bootstrap environment variables cannot reset an existing account.
 
 ## login
 
