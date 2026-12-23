@@ -55,7 +55,13 @@ export class ProjectLifecycle {
   private readonly persistenceFailures = new Set<string>();
   private readonly blockers = new Map<symbol, { paths: string[]; blocker: ProjectBlocker }>();
   private readonly active = new Map<string, number>();
-  private readonly admitted = new AsyncLocalStorage<{ paths: Set<string>; pending: number; release: () => void }>();
+  private readonly activeBindings = new Set<Set<string>>();
+  private readonly admitted = new AsyncLocalStorage<{
+    paths: Set<string>;
+    bindings: Set<string>;
+    pending: number;
+    release: () => void;
+  }>();
   private readonly file: string;
   constructor(private readonly storageDir: string) {
     this.file = path.join(storageDir, 'project-drain.json');
@@ -96,7 +102,17 @@ export class ProjectLifecycle {
     const inheritedPaths = inherited && inherited.pending > 0 ? inherited.paths : [];
     const paths = [...new Set([...inheritedPaths, ...checkouts.map(canonicalLifecyclePath)])];
     const done = this.begin(paths);
-    const root = { paths: new Set(paths), pending: 1, release: done };
+    const bindings = new Set(inherited?.pending ? inherited.bindings : []);
+    this.activeBindings.add(bindings);
+    const root = {
+      paths: new Set(paths),
+      bindings,
+      pending: 1,
+      release: () => {
+        this.activeBindings.delete(bindings);
+        done();
+      },
+    };
     try {
       return await this.admitted.run(root, work);
     } finally {
@@ -104,6 +120,23 @@ export class ProjectLifecycle {
       if (!root.pending) root.release();
     }
   }
+  /** Keep memberships alive through the final retained dispatch, even after the request returns. */
+  useBinding(bindingId: string): void {
+    const admission = this.admitted.getStore();
+    if (admission?.pending) admission.bindings.add(bindingId);
+  }
+
+  retainedBindings(): Set<string> {
+    const result = new Set<string>();
+    for (const bindings of this.activeBindings) {
+      for (const binding of bindings) result.add(binding);
+    }
+    for (const { blocker } of this.blockers.values()) {
+      if (blocker.kind === 'subscription') result.add(blocker.id);
+    }
+    return result;
+  }
+
   retain(): (() => void) | undefined {
     const root = this.admitted.getStore();
     if (!root?.pending) return undefined;

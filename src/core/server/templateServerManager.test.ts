@@ -2,6 +2,7 @@ import { mkdtemp, realpath, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 
+import * as lifecycle from '@src/application/projectLifecycle.js';
 import { activateRuntimeScopeEnvironment } from '@src/config/runtimeScopeEnv.js';
 import { createRuntimeTargetFingerprint } from '@src/config/runtimeTargetFingerprint.js';
 import { ClientManager } from '@src/core/client/clientManager.js';
@@ -47,6 +48,7 @@ vi.mock('@src/core/filtering/index.js', () => ({
   ClientTemplateTracker: vi.fn().mockImplementation(function () {
     return {
       addClientTemplate: vi.fn(),
+      getClientTemplates: vi.fn().mockReturnValue([]),
       removeClient: vi.fn().mockReturnValue([]),
       removeClientFromInstance: vi.fn().mockReturnValue(false),
       getClientCount: vi.fn().mockReturnValue(0),
@@ -145,6 +147,64 @@ describe('TemplateServerManager', () => {
     lastExit: null,
     lastError: null,
     currentPid,
+  });
+
+  it('drops a departing client reference without disconnecting the shared route', async () => {
+    const manager = templateServerManager as any;
+    const key = 'worker:hash';
+    const routes = new Map([[key, {}]]);
+    const transports = { instance: {} };
+    manager.sessionToRenderedHash.set('first', new Map([['worker', 'hash']]));
+    manager.clientTemplateTracker.getClientTemplates.mockReturnValueOnce([
+      { templateName: 'worker', instanceId: 'instance' },
+    ]);
+    manager.clientTemplateTracker.getClientCount.mockReturnValueOnce(1);
+    manager.clientInstancePool.getInstanceKeyById.mockReturnValueOnce(key);
+    await templateServerManager.cleanupTemplateServers('first', routes as any, transports as any);
+    expect(manager.clientInstancePool.removeClientFromInstance).toHaveBeenCalledWith(key, 'first');
+    expect(templateServerManager.getRenderedHashForSession('first', 'worker')).toBeUndefined();
+    expect(routes.has(key)).toBe(true);
+    expect(transports).toHaveProperty('instance');
+  });
+
+  it('expires idle bindings during unrelated checkout work while retaining pending dispatch', async () => {
+    const directory = await realpath(await mkdtemp(path.join(os.tmpdir(), 'binding-expiry-')));
+    const admission = new lifecycle.ProjectLifecycle(directory);
+    const spy = vi.spyOn(lifecycle, 'getProjectLifecycle').mockReturnValue(admission);
+    await templateServerManager.shutdown();
+    vi.useFakeTimers();
+    templateServerManager = new TemplateServerManager({ idleTimeoutMs: 100, cleanupIntervalMs: 10000 });
+    try {
+      const register = (sessionId: string) =>
+        templateServerManager.registerBindingContext(sessionId, {
+          project: { path: directory },
+          sessionId,
+          user: {},
+          environment: {},
+        });
+      const idle = await register('idle');
+      const active = await register('active');
+      const watched = await register('watched');
+      const unsubscribe = admission.block([directory], 'subscription', watched);
+      const finish = await admission.run([directory], async () => {
+        templateServerManager.getBindingContext(active);
+        return admission.retain()!;
+      });
+      vi.advanceTimersByTime(101);
+      await templateServerManager.cleanupIdleInstances();
+      expect(templateServerManager.getBindingContexts().has(idle)).toBe(false);
+      expect(templateServerManager.getBindingContexts().has(active)).toBe(true);
+      expect(templateServerManager.getBindingContexts().has(watched)).toBe(true);
+      finish();
+      unsubscribe();
+      await templateServerManager.cleanupIdleInstances();
+      expect(templateServerManager.getBindingContexts().has(watched)).toBe(false);
+      expect(templateServerManager.getBindingContexts().has(active)).toBe(false);
+    } finally {
+      spy.mockRestore();
+      vi.useRealTimers();
+      await rm(directory, { recursive: true, force: true });
+    }
   });
 
   it('isolates verified preparation receipts and removes them with ephemeral and transport binding ownership', async () => {
@@ -778,7 +838,7 @@ describe('TemplateServerManager', () => {
         replacementConfig,
         expect.anything(),
         expect.stringMatching(/^binding-/),
-        { perClient: true, shareable: false },
+        replacementConfig.template,
       );
     });
 

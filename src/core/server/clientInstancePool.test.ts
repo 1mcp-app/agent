@@ -127,6 +127,37 @@ describe('ClientInstancePool', () => {
   });
 
   describe('getOrCreateClientInstance', () => {
+    it('shares a default template only within the same checkout even for identical commands', async () => {
+      const config = { command: 'echo', args: ['constant'] };
+      const first = await pool.getOrCreateClientInstance('worker', config, mockContext, 'a');
+      const sibling = await pool.getOrCreateClientInstance('worker', config, { ...mockContext, sessionId: 'b' }, 'b');
+      const other = await pool.getOrCreateClientInstance(
+        'worker',
+        config,
+        { ...mockContext, project: { path: '/other' } },
+        'c',
+      );
+      expect(sibling).toBe(first);
+      pool.removeClientFromInstance(first.instanceKey, 'a');
+      pool.removeClientFromInstance(first.instanceKey, 'a');
+      expect(sibling.referenceCount).toBe(1);
+      expect(sibling.status).toBe('active');
+      expect(other).not.toBe(first);
+      expect(other.renderedHash).not.toBe(first.renderedHash);
+    });
+
+    it('keeps project-independent templates shareable across checkouts', async () => {
+      const config = { command: 'echo', projectTarget: { mode: 'independent' as const } };
+      const first = await pool.getOrCreateClientInstance('worker', config, mockContext, 'a');
+      const other = await pool.getOrCreateClientInstance(
+        'worker',
+        config,
+        { ...mockContext, project: { path: '/other' } },
+        'b',
+      );
+      expect(other).toBe(first);
+    });
+
     it('discards a pending instance created for a stale Runtime Scope fingerprint', async () => {
       const { createTransportsWithContext } = await import('@src/transport/transportFactory.js');
       const { ClientManager } = await import('@src/core/client/clientManager.js');

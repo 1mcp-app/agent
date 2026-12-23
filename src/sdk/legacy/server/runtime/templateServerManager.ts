@@ -208,6 +208,7 @@ export class TemplateServerManager {
       sessionId = opts.bindingId;
       const preparedContext = this.bindingContexts.get(sessionId);
       if (!preparedContext) throw new Error('Project binding is no longer available');
+      this.touchEphemeralClient(sessionId);
       context = preparedContext;
     } else {
       sessionId = await this.registerBindingContext(
@@ -248,10 +249,7 @@ export class TemplateServerManager {
     // Create client instances from templates
     for (const [templateName, templateConfig] of templateConfigs) {
       try {
-        const targetTemplateOptions =
-          !context.project || templateConfig.projectTarget?.mode === 'independent'
-            ? templateConfig.template
-            : { ...templateConfig.template, perClient: true, shareable: false };
+        const targetTemplateOptions = templateConfig.template;
         // Get or create client instance from template
         const instance = await this.clientInstancePool.getOrCreateClientInstance(
           templateName,
@@ -496,6 +494,7 @@ export class TemplateServerManager {
 
   public touchEphemeralClient(sessionId: string, templateName?: string): void {
     if (this.bindingContexts.has(sessionId) && !this.persistentSessions.has(sessionId)) {
+      getProjectLifecycle()?.useBinding(sessionId);
       this.ephemeralBindingActivity.set(sessionId, Date.now());
     }
     const clients = this.ephemeralClients.get(sessionId);
@@ -685,11 +684,7 @@ export class TemplateServerManager {
     transports: Record<string, Transport> = this.transports ?? {},
   ): Promise<number> {
     const sessionsWithMembership = new Set(this.ephemeralClients.keys());
-    const retainedBindings = new Set<string>();
-    for (const [bindingId, context] of this.bindingContexts) {
-      if (projectPaths(context).some((checkout) => getProjectLifecycle()?.status(checkout).blockers.length))
-        retainedBindings.add(bindingId);
-    }
+    const retainedBindings = getProjectLifecycle()?.retainedBindings() ?? new Set<string>();
     // Active requests and subscriptions retain their contextual membership.
     for (const [sessionId, session] of this.logicalSessions) {
       if (session.retainCount > 0) {
@@ -1100,7 +1095,6 @@ export class TemplateServerManager {
         const instance = this.clientInstancePool.getAllInstances().find((candidate) => candidate.id === instanceId);
         if (!instance) continue;
         const key = instance.instanceKey ?? `${templateName}:${instance.renderedHash}`;
-        this.clientInstancePool.removeClientFromInstance(key, bindingId);
         if (this.clientTemplateTracker.getClientCount(templateName, instanceId) <= 1) pending.add(key);
       }
       await this.cleanupTemplateServers(
