@@ -1050,7 +1050,12 @@ async function collectRuntimeCapabilityCatalog(
     }
     return snapshot;
   };
-  const pending = build();
+  const pending = build().catch((error: unknown) => {
+    // Promise.all can fail while other source workers are still pending. Retire
+    // this build's waits before its controller leaves scope ownership tracking.
+    controller.abort(error);
+    throw error;
+  });
   currentScope.pending = pending;
   const ownership = { controller, waiters: 0, settled: false };
   catalogWorkOwners.set(pending, ownership);

@@ -2,7 +2,10 @@ import type { Client } from '@modelcontextprotocol/client';
 
 import { BackendSleepAdapter, unwrapBackendSleepAdapter } from '@src/core/server/backendSleepAdapter.js';
 import type { OutboundConnection } from '@src/core/types/client.js';
-import { reportCatalogCoverageRestored } from '@src/sdk/contracts/catalogCoverageInvalidation.js';
+import {
+  reportCatalogCoverageRestored,
+  reportCatalogSubscriptionCoverage,
+} from '@src/sdk/contracts/catalogCoverageInvalidation.js';
 import { OneMcpProtocolError } from '@src/sdk/contracts/index.js';
 
 import type { AuthProviderTransport } from './legacyTransport.js';
@@ -193,6 +196,12 @@ export async function openModernSubscription(
       throw new OneMcpProtocolError(-32603, 'Subscription ended during setup');
     }
     void handle.closed.then(finish, finish);
+    const catalogKinds = ['tools', 'resources', 'prompts'] as const;
+    if (catalogKinds.some((kind) => filter[`${kind}ListChanged`] === true))
+      reportCatalogSubscriptionCoverage(
+        connection instanceof BackendSleepAdapter ? connection.current : connection,
+        catalogKinds.filter((kind) => handle!.honoredFilter[`${kind}ListChanged`] === true),
+      );
     entry.filter = handle.honoredFilter;
     entry.ready = true;
     for (const note of entry.pending.splice(0)) {

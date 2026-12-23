@@ -204,6 +204,22 @@ describe('modern interaction route binding', () => {
     expect((await bind())?.generation).not.toBe(first?.generation);
   });
 
+  it('classifies a capability change during binding acquisition as retryable unavailability', async () => {
+    const { bind, connection, tools } = fixture();
+    vi.mocked(connection.adapter.request).mockImplementationOnce(async () => {
+      await notifyBackendCapabilityChanges(connection, ['tools/list']);
+      return { tools };
+    });
+    await expect(bind()).rejects.toMatchObject({
+      code: -32000,
+      message: 'schema_evaluation_unavailable',
+      data: { 'app.1mcp/failure': { kind: 'protocol', code: 'schema_evaluation_unavailable' } },
+    });
+    expect(vi.mocked(connection.adapter.request).mock.calls.every(([request]) => request.method === 'tools/list')).toBe(
+      true,
+    );
+  });
+
   it('does not lend an interaction owner to anonymous or hidden calls', async () => {
     const { manager } = fixture();
     expect(

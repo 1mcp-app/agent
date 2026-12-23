@@ -4,11 +4,14 @@ import { requestLegacyAdapter } from '@src/core/client/legacyAdapterRequest.js';
 import { AgentConfigManager } from '@src/core/server/agentConfig.js';
 import { unwrapBackendSleepAdapter } from '@src/core/server/backendSleepAdapter.js';
 import { isBackendDiscoverable, type OutboundConnection, type OutboundConnections } from '@src/core/types/client.js';
-import { getCatalogCoverageRevision, hasLostCatalogCoverage } from '@src/sdk/contracts/catalogCoverageInvalidation.js';
+import {
+  getCatalogCoverageRevision,
+  hasConfirmedCatalogCoverage,
+  hasLostCatalogCoverage,
+} from '@src/sdk/contracts/catalogCoverageInvalidation.js';
 import { ErrorCode, OneMcpProtocolError } from '@src/sdk/contracts/index.js';
 
 import {
-  CapabilityCursorCapacityError,
   type CapabilityPage,
   getCapabilityPaginationGeneration,
   registerCapabilityPaginationNotifications,
@@ -43,7 +46,10 @@ interface SourceCache {
   entries: Map<string, RetainedSource>;
 }
 let nextInventory = 1;
-const observedInventories = new WeakMap<OutboundConnection, { id: number; contents: string }>();
+const observedInventories = new WeakMap<
+  OutboundConnection,
+  Partial<Record<CapabilityKind, { id: number; contents: string }>>
+>();
 const caches = new WeakMap<OutboundConnections, SourceCache>();
 const MAX_SOURCES = 256;
 const MAX_BYTES = 32 * 1024 * 1024;
@@ -53,7 +59,6 @@ const METHODS = {
   resourceTemplates: 'resources/templates/list',
   prompts: 'prompts/list',
 } as const;
-let refreshing = 0;
 
 /** A canceled waiter does not cancel another caller's shared discovery. */
 export async function waitForCatalogWork<T>(work: Promise<T>, signal?: AbortSignal): Promise<T> {
@@ -128,7 +133,7 @@ export async function acquireCapabilitySource(
   }
   const previous = cache.entries.get(key);
   if (previous?.configuration === configuration && previous.isCurrent()) {
-    // Explicit refresh bypasses a completed result, but concurrent refreshes still share work.
+    // Explicit refresh also supersedes pending work; ordinary callers share it.
     if (!refresh && previous.pending && !previous.controller.signal.aborted)
       return joinSource(previous, previous.pending, signal);
     if (!refresh && previous.result && Date.now() < previous.result.expiresAt) {
@@ -138,7 +143,6 @@ export async function acquireCapabilitySource(
     }
   }
   if (previous) dispose(cache, key, previous);
-  if (refreshing >= MAX_SOURCES) throw new CapabilityCursorCapacityError();
   while (cache.entries.size >= MAX_SOURCES) {
     const oldest = cache.entries.entries().next().value!;
     dispose(cache, oldest[0], oldest[1]);
@@ -171,9 +175,10 @@ export async function acquireCapabilitySource(
     ['tools', 'resources', 'prompts'].every((kind) => {
       const capability = connection.capabilities?.[kind as 'tools' | 'resources' | 'prompts'];
       if (!capability) return true;
-      return typeof capability === 'object' && !Array.isArray(capability) && capability.listChanged === true;
+      if (typeof capability !== 'object' || Array.isArray(capability) || capability.listChanged !== true) return false;
+      if (physicalAdapter.protocol?.era !== 'modern') return true;
+      return hasConfirmedCatalogCoverage(physicalAdapter, kind as 'tools' | 'resources' | 'prompts');
     });
-  refreshing++;
   entry.pending = (async () => {
     let count = 0;
     let bytes = 0;
@@ -238,9 +243,14 @@ export async function acquireCapabilitySource(
         ];
       }),
     );
-    const contents = createHash('sha256')
-      .update(JSON.stringify(pages.map((provider) => [provider.kind, !!provider.error, [...provider.pages]])))
-      .digest('hex');
+    const contents = new Map(
+      pages.map((provider) => [
+        provider.kind,
+        createHash('sha256')
+          .update(JSON.stringify([...provider.pages]))
+          .digest('hex'),
+      ]),
+    );
     const retainedBytes = pages.reduce(
       (total, provider) =>
         total +
@@ -253,14 +263,25 @@ export async function acquireCapabilitySource(
     );
     const result: CapturedCapabilitySource = {
       observe() {
-        if (pages.some((provider) => provider.error)) return;
-        const previous = observedInventories.get(connection);
-        if (!previous || previous.id < inventoryId) observedInventories.set(connection, { id: inventoryId, contents });
+        let observed = observedInventories.get(connection);
+        if (!observed) {
+          observed = {};
+          observedInventories.set(connection, observed);
+        }
+        for (const provider of pages) {
+          // Failure does not prove removal, but successful kinds still fence
+          // older callers even when a sibling capability collection failed.
+          if (provider.error) continue;
+          const previous = observed[provider.kind];
+          if (!previous || previous.id < inventoryId)
+            observed[provider.kind] = { id: inventoryId, contents: contents.get(provider.kind)! };
+        }
       },
-      isDataCurrent: () => {
-        const observed = observedInventories.get(connection);
-        return !observed || observed.id <= inventoryId || observed.contents === contents;
-      },
+      isDataCurrent: () =>
+        pages.every((provider) => {
+          const observed = observedInventories.get(connection)?.[provider.kind];
+          return !observed || observed.id <= inventoryId || observed.contents === contents.get(provider.kind);
+        }),
       pages,
       bytes: retainedBytes,
       expiresAt: reliable ? Infinity : collectedAt + maxAge,
@@ -278,7 +299,6 @@ export async function acquireCapabilitySource(
     }
     return result;
   })().finally(() => {
-    refreshing--;
     entry.pending = undefined;
   });
   return joinSource(entry, entry.pending, signal);

@@ -19,6 +19,7 @@ import {
   runWithNativeInitialInputResponses,
   withSelectedNativeInputResponses,
 } from '@src/gateway/interactions/nativeInputResponses.js';
+import { hasConfirmedCatalogCoverage } from '@src/sdk/contracts/catalogCoverageInvalidation.js';
 import { JSON_VALUE_LIMITS } from '@src/sdk/contracts/index.js';
 import { withRequestProgress } from '@src/sdk/contracts/requestProgress.js';
 
@@ -658,6 +659,24 @@ describe('ModernSdkClientAdapter custom HTTP headers', () => {
     name: 'act',
     inputSchema: { type: 'object', properties: { region: { type: 'string', 'x-mcp-header': 'Region' } } },
   };
+  it.each([false, true])('publishes only acknowledged catalog coverage during startup, honored=%s', async (honored) => {
+    const { adapter, client, transport } = mockedHttpAdapter();
+    vi.spyOn(client, 'getServerCapabilities').mockReturnValue({ tools: { listChanged: true } });
+    vi.spyOn(client, 'listen').mockImplementation(async (filter) => {
+      await transport.send({
+        jsonrpc: '2.0',
+        id: ++nextListId,
+        method: 'subscriptions/listen',
+        params: { notifications: filter },
+      } as never);
+      return { honoredFilter: honored ? filter : {}, closed: new Promise<'remote'>(() => {}), close: async () => {} };
+    });
+    await adapter.start();
+    expect(hasConfirmedCatalogCoverage(adapter, 'tools')).toBe(honored);
+    expect(hasConfirmedCatalogCoverage(adapter, 'resources')).toBe(false);
+    await adapter.close();
+  });
+
   function mockedHttpAdapter() {
     const client = new Client({ name: 'header-client', version: '1' });
     vi.spyOn(client, 'getProtocolEra').mockReturnValue('modern');

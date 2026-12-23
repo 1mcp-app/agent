@@ -7,7 +7,10 @@ import {
   unregisterCapabilityPaginationForwarder,
 } from '@src/core/capabilities/capabilityPagination.js';
 import { type ResourceRouteOwner } from '@src/core/capabilities/capabilityVisibility.js';
-import { acquireRuntimeCapabilityCatalog } from '@src/core/capabilities/runtimeCapabilityCatalog.js';
+import {
+  acquireRuntimeCapabilityCatalog,
+  RuntimeCatalogBackendChangedError,
+} from '@src/core/capabilities/runtimeCapabilityCatalog.js';
 import { resolveCapabilityVisibility } from '@src/core/protocol/requestHandlerUtils.js';
 import { resolveResourceRoute } from '@src/core/protocol/resourceTemplateRouting.js';
 import type { ServerManager } from '@src/core/server/serverManager.js';
@@ -17,6 +20,8 @@ import { toImmutableJsonValue } from '@src/gateway/contracts/immutableJson.js';
 import type { InteractionBinding } from '@src/gateway/interactions/interactionOwner.js';
 import { withInteractionRoute } from '@src/gateway/interactions/interactionRoute.js';
 import type { AuthInfo } from '@src/transport/http/middlewares/scopeAuthMiddleware.js';
+
+import { modernCatalogUnavailableError } from './modernCatalogErrors.js';
 
 const identities = new WeakMap<object, string>();
 const sourceEpochs = new WeakMap<OutboundConnection, OutboundConnections>();
@@ -106,13 +111,21 @@ export async function createModernInteractionBinding(
     visibility = { ...visibility, resourceOwner };
   }
   const serverConfigs = getConfiguredServerTargets();
-  const snapshot = await acquireRuntimeCapabilityCatalog(
-    connections,
-    visibility,
-    kind === 'resources' ? { signal, reuse: true } : { serverConfigs, signal, reuse: true },
-  );
-  const selected =
-    kind === 'resources' ? resolveResourceRoute(snapshot, publicIdentity) : snapshot.resolve(kind, publicIdentity);
+  const { snapshot, selected } = await (async () => {
+    try {
+      const snapshot = await acquireRuntimeCapabilityCatalog(
+        connections,
+        visibility,
+        kind === 'resources' ? { signal, reuse: true } : { serverConfigs, signal, reuse: true },
+      );
+      const selected =
+        kind === 'resources' ? resolveResourceRoute(snapshot, publicIdentity) : snapshot.resolve(kind, publicIdentity);
+      return { snapshot, selected };
+    } catch (error) {
+      if (error instanceof RuntimeCatalogBackendChangedError) throw modernCatalogUnavailableError();
+      throw error;
+    }
+  })();
   if (!selected?.connection) return undefined;
   const { entry, connection } = selected;
   let epochConnections = sourceEpochs.get(connection);

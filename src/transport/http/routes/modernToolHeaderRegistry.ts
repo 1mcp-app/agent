@@ -19,6 +19,8 @@ import { withInteractionRoute } from '@src/gateway/interactions/interactionRoute
 import type { JsonValue } from '@src/sdk/contracts/index.js';
 import { createMcpParamHeaders, scanMcpParamDeclarations } from '@src/sdk/contracts/mcpParamHeaders.js';
 
+import { modernCatalogUnavailableError } from './modernCatalogErrors.js';
+
 /**
  * This registry only projects already-admitted schemas for the SDK's header lookup.
  * fromJsonSchema's default validator compiles synchronously; never use it here.
@@ -83,7 +85,7 @@ export async function resolveModernToolHeaderRegistry(
     const acquisitionVisibility = toolListContinuation
       ? { ...visibility, serverCandidates: new Map<string, string>() }
       : visibility;
-    const { selected, definition } = await (async () => {
+    const { selected, definition, unavailable } = await (async () => {
       try {
         const snapshot = await acquireRuntimeCapabilityCatalog(connections, acquisitionVisibility, {
           serverConfigs,
@@ -96,9 +98,7 @@ export async function resolveModernToolHeaderRegistry(
         });
         return { selected: snapshot.resolve('tools', name), definition: snapshot.getToolDefinition(name) };
       } catch (error) {
-        // A notification during acquisition cannot authorize newly discovered
-        // declarations. Let the owned dispatch gate retain its InvalidParams error.
-        if (error instanceof RuntimeCatalogBackendChangedError) return {};
+        if (error instanceof RuntimeCatalogBackendChangedError) return { unavailable: true };
         throw error;
       }
     })();
@@ -107,6 +107,7 @@ export async function resolveModernToolHeaderRegistry(
         headerTool: undefined,
         close: () => {},
         async run<T>(_operation: () => Promise<T>, _additionalFence: () => boolean = () => true): Promise<T> {
+          if (unavailable) throw modernCatalogUnavailableError();
           // An unobserved definition cannot authorize a later, freshly discovered
           // external provider whose declarations were never checked by the SDK.
           throw new ProtocolError(-32602, 'Tool definition is unavailable');
