@@ -13,6 +13,7 @@ import {
 
 import { CapabilityCatalog } from './capabilityCatalog.js';
 import { createCapabilityVisibility, createResourceRouteOwner } from './capabilityVisibility.js';
+import { isConfiguredToolSnapshotComplete, readConfiguredToolSnapshot } from './configuredToolSnapshot.js';
 import {
   acquireRuntimeCapabilityCatalog,
   evictRuntimeCapabilityCatalogSession,
@@ -543,4 +544,128 @@ describe('runtime catalog reuse', () => {
     expect(pending.connection.adapter.cancel).toHaveBeenCalledOnce();
     expect(snapshot.generation.entries.filter((entry) => entry.route.kind === 'tools')).toHaveLength(2);
   });
+
+  it.each(['cached', 'pending'] as const)(
+    'uses the actual expiry of an earlier %s source for aggregate joins',
+    async (mode) => {
+      const config = AgentConfigManager.getInstance();
+      const previous = config.get('catalogMaxAgeMs');
+      config.updateConfig({ catalogMaxAgeMs: 1000 });
+      const now = vi.spyOn(Date, 'now').mockReturnValue(1000);
+      let releaseX: ((value: unknown) => void) | undefined;
+      let releaseY: ((value: unknown) => void) | undefined;
+      const work: Array<Promise<unknown>> = [];
+      try {
+        const x = fixture(false);
+        const y = fixture(false);
+        if (mode === 'pending') x.connection.capabilities = { tools: {}, prompts: {} };
+        let reads = 0;
+        x.request.mockImplementation(async ({ method }) => {
+          if (method === 'tools/list') return { tools: [tool(++reads === 1 ? 'old' : 'current')] };
+          if (reads === 1)
+            return new Promise((resolve) => {
+              releaseX = resolve;
+            });
+          return { prompts: [] };
+        });
+        y.request.mockImplementation(
+          () =>
+            new Promise((resolve) => {
+              releaseY = resolve;
+            }),
+        );
+        const connections = new Map([
+          ['x', x.connection],
+          ['y', y.connection],
+        ]);
+        const initial = acquireRuntimeCapabilityCatalog(
+          connections,
+          createCapabilityVisibility([['x', 'backend']], 'initial'),
+          reuse,
+        );
+        work.push(initial.catch(() => undefined));
+        if (mode === 'cached') await initial;
+        else await vi.waitFor(() => expect(releaseX).toBeDefined());
+        now.mockReturnValue(1900);
+        const visibility = createCapabilityVisibility(
+          [
+            ['x', 'backend'],
+            ['y', 'slow'],
+          ],
+          'aggregate',
+        );
+        const first = acquireRuntimeCapabilityCatalog(connections, visibility, reuse);
+        work.push(first.catch(() => undefined));
+        await vi.waitFor(() => expect(releaseY).toBeDefined());
+        now.mockReturnValue(2100);
+        const second = acquireRuntimeCapabilityCatalog(connections, visibility, reuse);
+        work.push(second.catch(() => undefined));
+        await vi.waitFor(() => expect(reads).toBe(2));
+        expect(x.connection.adapter.cancel).not.toHaveBeenCalled();
+        releaseY!({ tools: [] });
+        expect((await second).resolve('tools', 'backend_1mcp_current')).toBeDefined();
+        releaseX?.({ prompts: [] });
+        await Promise.all(work);
+      } finally {
+        releaseX?.({ prompts: [] });
+        releaseY?.({ tools: [] });
+        await Promise.all(work);
+        now.mockRestore();
+        config.updateConfig({ catalogMaxAgeMs: previous });
+      }
+    },
+  );
+
+  it.each(['success', 'timeout'] as const)(
+    'does not overwrite a newer configured inventory with a stale %s build',
+    async (admission) => {
+      const x = fixture();
+      x.replaceTools([tool('old')]);
+      const y = fixture();
+      let release!: (value: unknown) => void;
+      y.request.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            release = resolve;
+          }),
+      );
+      const connections = new Map([
+        ['x', x.connection],
+        ['y', y.connection],
+      ]);
+      const visibleX = createCapabilityVisibility([['x', 'backend']], 'x');
+      await acquireRuntimeCapabilityCatalog(connections, visibleX, reuse);
+      const stale = acquireRuntimeCapabilityCatalog(
+        connections,
+        createCapabilityVisibility(
+          [
+            ['x', 'backend'],
+            ['y', 'slow'],
+          ],
+          'all',
+        ),
+        reuse,
+      );
+      const refused = expect(stale).rejects.toBeInstanceOf(RuntimeCatalogBackendChangedError);
+      await vi.waitFor(() => expect(release).toBeDefined());
+      x.replaceTools([tool('current')]);
+      await acquireRuntimeCapabilityCatalog(connections, visibleX, { ...reuse, refresh: true });
+      const published = readConfiguredToolSnapshot(x.connection);
+      expect(published?.map((tool) => tool.name)).toEqual(['current']);
+      const spy =
+        admission === 'timeout'
+          ? vi
+              .spyOn(schemaBoundary, 'admit')
+              .mockRejectedValueOnce(new SchemaBoundaryError('schema_evaluation_timeout', true))
+          : undefined;
+      try {
+        release({ tools: [] });
+        await refused;
+        expect(readConfiguredToolSnapshot(x.connection)).toBe(published);
+        expect(isConfiguredToolSnapshotComplete(x.connection)).toBe(true);
+      } finally {
+        spy?.mockRestore();
+      }
+    },
+  );
 });

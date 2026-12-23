@@ -100,30 +100,37 @@ export async function createModernInteractionBinding(
   >;
   const publicIdentity = record[kind === 'resources' ? 'uri' : 'name'];
   if (typeof publicIdentity !== 'string') return undefined;
-  const connections = manager.getClients();
-  let visibility = resolveCapabilityVisibility(
-    connections,
-    config,
-    config.bindingId ?? config.logicalTemplateSessionId,
-    kind,
-  );
-  if (kind === 'resources') {
-    visibility = { ...visibility, resourceOwner };
-  }
-  const serverConfigs = getConfiguredServerTargets();
   const { snapshot, selected } = await (async () => {
-    try {
-      const snapshot = await acquireRuntimeCapabilityCatalog(
-        connections,
-        visibility,
-        kind === 'resources' ? { signal, reuse: true } : { serverConfigs, signal, reuse: true },
-      );
-      const selected =
-        kind === 'resources' ? resolveResourceRoute(snapshot, publicIdentity) : snapshot.resolve(kind, publicIdentity);
-      return { snapshot, selected };
-    } catch (error) {
-      if (error instanceof RuntimeCatalogBackendChangedError) throw modernCatalogUnavailableError();
-      throw error;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        const connections = manager.getClients();
+        let visibility = resolveCapabilityVisibility(
+          connections,
+          config,
+          config.bindingId ?? config.logicalTemplateSessionId,
+          kind,
+        );
+        if (kind === 'resources') {
+          visibility = { ...visibility, resourceOwner };
+        }
+        const serverConfigs = getConfiguredServerTargets();
+
+        const snapshot = await acquireRuntimeCapabilityCatalog(
+          connections,
+          visibility,
+          kind === 'resources' ? { signal, reuse: true } : { serverConfigs, signal, reuse: true },
+        );
+        const selected =
+          kind === 'resources'
+            ? resolveResourceRoute(snapshot, publicIdentity)
+            : snapshot.resolve(kind, publicIdentity);
+        return { snapshot, selected };
+      } catch (error) {
+        if (!(error instanceof RuntimeCatalogBackendChangedError)) throw error;
+        if (attempt === 1 || signal?.aborted) throw modernCatalogUnavailableError();
+        // Only read-only capture/selection is retried; no tools/call is replayed.
+        // The next attempt resolves current candidates and configuration again.
+      }
     }
   })();
   if (!selected?.connection) return undefined;

@@ -155,6 +155,7 @@ export async function acquireCapabilitySource(
   configuration: string,
   refresh = false,
   signal?: AbortSignal,
+  onCapture?: (expiresAt: number) => void,
 ): Promise<CapturedCapabilitySource> {
   signal?.throwIfAborted();
   let cache = caches.get(connections);
@@ -165,11 +166,14 @@ export async function acquireCapabilitySource(
   const previous = cache.entries.get(key);
   if (previous?.configuration === configuration && previous.isCurrent()) {
     // Explicit refresh also supersedes pending work; ordinary callers share it.
-    if (!refresh && previous.pending && !previous.controller.signal.aborted && Date.now() < previous.expiresAt)
+    if (!refresh && previous.pending && !previous.controller.signal.aborted && Date.now() < previous.expiresAt) {
+      onCapture?.(previous.expiresAt);
       return joinSource(previous, previous.pending, signal);
+    }
     if (!refresh && previous.result && previous.result.isDataCurrent() && Date.now() < previous.result.expiresAt) {
       cache.entries.delete(key);
       cache.entries.set(key, previous);
+      onCapture?.(previous.result.expiresAt);
       return previous.result;
     }
   }
@@ -199,6 +203,7 @@ export async function acquireCapabilitySource(
   };
   cache.entries.set(key, entry);
   const inventoryId = nextInventory++;
+  onCapture?.(entry.expiresAt);
   entry.pending = (async () => {
     let count = 0;
     let bytes = 0;

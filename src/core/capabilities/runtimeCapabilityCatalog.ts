@@ -449,6 +449,7 @@ async function collectRuntimeCapabilityCatalog(
   currentScope.controllers.add(controller);
   const signal = controller.signal;
   options = { ...options, serverConfigs: structuredClone(options.serverConfigs ?? {}) };
+  const ownership = { controller, waiters: 0, settled: false, joinUntil };
   const build = async (): Promise<RuntimeCapabilitySnapshot> => {
     currentScope.latestStarted = started;
     currentScope.lastAccess = Date.now();
@@ -583,6 +584,9 @@ async function collectRuntimeCapabilityCatalog(
                 JSON.stringify(options.serverConfigs?.[server] ?? null),
                 refresh,
                 collectionSignal,
+                (expiresAt) => {
+                  ownership.joinUntil = Math.min(ownership.joinUntil, expiresAt);
+                },
               ),
               collectionSignal,
             );
@@ -733,7 +737,7 @@ async function collectRuntimeCapabilityCatalog(
       scopedState.admissionOutcomes.set(routeKey, { started, connectionKey, error });
       if (!error) return;
       const connection = captured.get(connectionKey);
-      if (connection) publishConfiguredToolSnapshot(connection, [], false);
+      if (connection && isProviderCurrent(connectionKey, 'tools')) publishConfiguredToolSnapshot(connection, [], false);
     };
     const schemaContracts = new Map<string, ToolSchemaContracts>();
     const admissionTimeouts: string[] = [];
@@ -1124,7 +1128,7 @@ async function collectRuntimeCapabilityCatalog(
       return snapshot;
     };
     const snapshot = bindSnapshot(visibility);
-    if (state.scopes.get(scope) === scopedState && (started === scopedState.latestStarted || !scopedState.snapshot)) {
+    if (snapshot.isCurrent() && (started === scopedState.latestStarted || !scopedState.snapshot)) {
       scopedState.snapshot = snapshot;
       // A supervised wake can replace the physical adapter while preserving the
       // validated retained contract. Fence future reuse without rejecting that call.
@@ -1170,7 +1174,6 @@ async function collectRuntimeCapabilityCatalog(
     throw error;
   });
   currentScope.pending = pending;
-  const ownership = { controller, waiters: 0, settled: false, joinUntil };
   catalogWorkOwners.set(pending, ownership);
   void pending
     .finally(() => {

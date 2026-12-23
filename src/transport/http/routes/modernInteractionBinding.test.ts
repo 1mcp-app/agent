@@ -208,9 +208,9 @@ describe('modern interaction route binding', () => {
     expect((await bind())?.generation).not.toBe(first?.generation);
   });
 
-  it('classifies a capability change during binding acquisition as retryable unavailability', async () => {
+  it('returns retryable unavailability after one read-only retry under permanent churn', async () => {
     const { bind, connection, tools } = fixture();
-    vi.mocked(connection.adapter.request).mockImplementationOnce(async () => {
+    vi.mocked(connection.adapter.request).mockImplementation(async () => {
       await notifyBackendCapabilityChanges(connection, ['tools/list']);
       return { tools };
     });
@@ -219,6 +219,7 @@ describe('modern interaction route binding', () => {
       message: 'schema_evaluation_unavailable',
       data: { 'app.1mcp/failure': { kind: 'protocol', code: 'schema_evaluation_unavailable' } },
     });
+    expect(connection.adapter.request).toHaveBeenCalledTimes(2);
     expect(vi.mocked(connection.adapter.request).mock.calls.every(([request]) => request.method === 'tools/list')).toBe(
       true,
     );
@@ -261,6 +262,49 @@ describe('modern interaction route binding', () => {
     evictRuntimeCapabilityCatalogSession(connections, 'proxy-a');
     expect(isModernInteractionBindingCurrent(binding)).toBe(false);
   });
+
+  it.each(['unchanged', 'outside-grant'] as const)(
+    'retries only read-only acquisition after sibling churn, selection=%s',
+    async (selection) => {
+      const { connection, connections, manager } = fixture();
+      let notifyOnce = false;
+      const other = createMockOutboundConnection({ name: 'other', tags: ['test'], capabilities: { tools: {} } });
+      vi.mocked(other.adapter.request).mockImplementation(async () => {
+        if (notifyOnce) {
+          notifyOnce = false;
+          if (selection === 'outside-grant') connection.tags = ['outside'];
+          await notifyBackendCapabilityChanges(other, ['tools/list']);
+        }
+        return { tools: [] };
+      });
+      connections.set('other', other);
+      const bind = () =>
+        createModernInteractionBinding(
+          manager,
+          { tags: ['test'], tagFilterMode: 'simple-or' },
+          'tools/call',
+          { name: 'server_1mcp_echo', arguments: {} },
+          auth,
+          {},
+        );
+      const initial = (await bind())!;
+      await notifyBackendCapabilityChanges(other, ['tools/list']);
+      notifyOnce = true;
+      const reauthorized = await bind();
+      if (selection === 'unchanged') {
+        expect(reauthorized).toEqual(initial);
+        expect(isModernInteractionBindingCurrent(initial)).toBe(true);
+      } else {
+        expect(reauthorized).toBeUndefined();
+        expect(isModernInteractionBindingCurrent(initial)).toBe(false);
+      }
+      expect(other.adapter.request).toHaveBeenCalledTimes(3);
+      for (const provider of [connection, other])
+        expect(
+          vi.mocked(provider.adapter.request).mock.calls.every(([request]) => request.method === 'tools/list'),
+        ).toBe(true);
+    },
+  );
 
   it('does not lend an interaction owner to anonymous or hidden calls', async () => {
     const { manager } = fixture();
