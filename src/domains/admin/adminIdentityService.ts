@@ -546,6 +546,8 @@ export class AdminIdentityService {
     let fd: number | undefined;
     try {
       fd = fs.openSync(tempPath, 'wx', 0o600);
+      // open applies the process umask, which may even remove owner access.
+      if (process.platform !== 'win32') fs.fchmodSync(fd, 0o600);
       // The unpublished entry must preserve verified Windows access before secrets are written.
       await secureWindowsAdminRecoveryReplacement(filePath, tempPath);
       fs.writeFileSync(fd, JSON.stringify(state, null, 2), { encoding: 'utf8', mode: 0o600 });

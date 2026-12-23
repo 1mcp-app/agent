@@ -199,6 +199,18 @@ describe('offline Admin password recovery', () => {
     },
   );
 
+  it.skipIf(process.platform === 'win32')('restores owner access when creation masks read permission', async () => {
+    // Simulate umask 0400 on just the replacement without affecting other tests or locks.
+    const open = fs.openSync;
+    vi.spyOn(fs, 'openSync').mockImplementation((file, flags, mode) => {
+      if (String(file).endsWith('.recovery.tmp')) return open(file, flags, 0o200);
+      return open(file, flags, mode);
+    });
+    await reset();
+    expect(fs.statSync(statePath).mode & 0o777).toBe(0o600);
+    expect((await service.login({ username: 'operator', password: newPassword })).account.username).toBe('operator');
+  });
+
   it('does not claim the Windows runtime when ACL inspection fails', async () => {
     const original = process.platform;
     Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
