@@ -29,6 +29,59 @@ function jobRuns(
   );
 }
 describe('release-pipeline workflow', () => {
+  it('cleans only temporary artifacts after publication, finalization and evidence attachment', () => {
+    const cleanup = workflow.jobs.cleanup;
+    expect(cleanup.needs).toEqual(['release', 'finalize', 'attach-summary']);
+    expect(cleanup.permissions).toEqual({ actions: 'write' });
+    const needs = Object.fromEntries(cleanup.needs.map((name: string) => [name, { result: 'success' }]));
+    expect(jobRuns(cleanup.if, needs)).toBe(true);
+    expect(jobRuns(cleanup.if, needs, true)).toBe(false);
+    for (const name of cleanup.needs) {
+      for (const result of ['failure', 'cancelled', 'skipped']) {
+        expect(jobRuns(cleanup.if, { ...needs, [name]: { result } })).toBe(false);
+      }
+    }
+
+    const temporary = [
+      'npm-candidate',
+      'release-gates',
+      'release-summary',
+      'versioned-publication-state',
+      'alias-publication-state',
+      'docker-basic-amd64',
+      'docker-basic-arm64',
+      'docker-extended-amd64',
+      'docker-extended-arm64',
+    ];
+    const artifacts = [...temporary, '1mcp-linux-x64', '1mcp-win32-x64.exe', 'docker-unknown'];
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'release-cleanup-'));
+    try {
+      const mock = `
+        gh() {
+          if [[ "$1 $2 $3" == "api --paginate repos/example/agent/actions/runs/123/artifacts?per_page=100" ]]; then
+            echo "$ARTIFACTS"
+          else
+            echo "$*"
+          fi
+        }
+      `;
+      const calls = execFileSync('bash', ['-c', mock + cleanup.steps[0].run], {
+        cwd,
+        encoding: 'utf8',
+        env: {
+          GITHUB_REPOSITORY: 'example/agent',
+          GITHUB_RUN_ID: '123',
+          ARTIFACTS: artifacts.map((name, i) => `${i + 1}\t${name}`).join('\n'),
+        },
+      });
+      expect(calls.trim().split('\n')).toEqual(
+        temporary.map((_, i) => `api --method DELETE repos/example/agent/actions/artifacts/${i + 1}`),
+      );
+    } finally {
+      fs.rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
   it('checks the final version SHA with the existing full quality and native-security workflows', () => {
     expect(workflow.jobs['update-version'].needs).toBe('validate');
     expect(workflow.jobs.ci.needs).toBe('candidate');

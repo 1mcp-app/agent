@@ -330,3 +330,26 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: node scripts/attach-release-summary.cjs
+
+  cleanup:
+    needs: [release, finalize, attach-summary]
+    if: ${{ !cancelled() && needs.release.result == 'success' && needs.finalize.result == 'success' && needs.attach-summary.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: Remove temporary artifacts from this completed release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          api="repos/$GITHUB_REPOSITORY/actions"
+          gh api --paginate "$api/runs/$GITHUB_RUN_ID/artifacts?per_page=100" \
+            --jq '.artifacts[] | select(.expired == false) | [.id, .name] | @tsv' > artifacts.tsv
+          while IFS=$'\t' read -r id name; do
+            case "$name" in
+              npm-candidate|release-gates|release-summary|versioned-publication-state|alias-publication-state|docker-basic-amd64|docker-basic-arm64|docker-extended-amd64|docker-extended-arm64)
+                gh api --method DELETE "$api/artifacts/$id" ;;
+            esac
+          done < artifacts.tsv

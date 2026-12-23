@@ -255,6 +255,27 @@ describe('test-and-validate workflow', () => {
     expect(native.jobs.native.strategy.matrix.include).toContainEqual({ os: macOSRunner, binary: '1mcp' });
   });
 
+  it('skips diagnostic uploads on successful release checks', () => {
+    const ci = YAML.parse(readRepoFile('.github/workflows/test-and-validate.yml'));
+    const native = YAML.parse(readRepoFile('.github/workflows/native-credentials.yml'));
+    const docker = YAML.parse(readRepoFile('.github/workflows/build-docker-images.yml'));
+    const timing = ci.jobs['test-e2e-parallel'].steps.find(
+      (step: { name?: string }) => step.name === 'Upload E2E timing report',
+    );
+    expect(timing.if).toBe('${{ !cancelled() && (!inputs.release_gate || failure()) }}');
+    const evidence = native.jobs.native.steps.filter((step: { uses?: string }) =>
+      step.uses?.startsWith('actions/upload-artifact@'),
+    );
+    expect(evidence).toHaveLength(2);
+    for (const step of evidence) {
+      expect(step.if).toBe("always() && runner.os == 'Windows' && (!inputs.checkout_ref || failure())");
+    }
+    const build = docker.jobs.docker.steps.find((step: { uses?: string }) =>
+      step.uses?.startsWith('docker/build-push-action@'),
+    );
+    expect(build.env.DOCKER_BUILD_RECORD_UPLOAD).toBe('false');
+  });
+
   it('runs E2E independently and keeps test suites isolated', () => {
     const workflow = readRepoFile('.github/workflows/test-and-validate.yml');
     const packageJson = JSON.parse(readRepoFile('package.json')) as {
@@ -431,7 +452,9 @@ describe('test-and-validate workflow', () => {
       const artifact = job.steps.find(
         (step) => step.with?.name === `windows-installer-${shell}-` + '${{ github.sha }}',
       );
-      expect(artifact?.if).toBe(`\${{ !cancelled() && steps.export-${shell}.outcome == 'success' }}`);
+      expect(artifact?.if).toBe(
+        `\${{ !cancelled() && (!inputs.release_gate || failure()) && steps.export-${shell}.outcome == 'success' }}`,
+      );
       expect(artifact?.with?.path).toBe(`.tmp/windows-installer-${shell}.xml`);
       expect(artifact?.with?.['if-no-files-found']).toBe('error');
     }
