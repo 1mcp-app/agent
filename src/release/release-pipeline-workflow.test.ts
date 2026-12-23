@@ -70,40 +70,30 @@ describe('release-pipeline workflow', () => {
       'docker-unknown',
       'e2e-timings-shard-1-other',
     ];
-    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'release-cleanup-'));
-    try {
-      const mock = `
-        gh() {
-          if [[ "$1 $2 $3" == "api --paginate repos/example/agent/actions/runs/123/artifacts?per_page=100" ]]; then
-            [[ "$4" == "--jq" ]]
-            jq -r "$5" <<< "$ARTIFACTS"
-          else
-            echo "$*"
-          fi
-        }
-      `;
-      const calls = execFileSync('bash', ['-c', mock + cleanup.steps[0].run], {
-        cwd,
-        encoding: 'utf8',
-        env: {
-          GITHUB_REPOSITORY: 'example/agent',
-          GITHUB_RUN_ID: '123',
-          PATH: process.env.PATH,
-          GITHUB_SHA: 'abc',
-          ARTIFACTS: JSON.stringify({
-            artifacts: [
-              ...artifacts.map((name, i) => ({ id: i + 1, name, expired: false })),
-              { id: 999, name: 'release-summary', expired: true },
-            ],
-          }),
-        },
-      });
-      expect(calls.trim().split('\n')).toEqual(
-        temporary.map((_, i) => `api --method DELETE repos/example/agent/actions/artifacts/${i + 1}`),
-      );
-    } finally {
-      fs.rmSync(cwd, { recursive: true, force: true });
-    }
+    const rows = artifacts.map((name, i) => ({ id: i + 1, name, expired: false }));
+    const pages = [
+      { artifacts: rows.slice(0, 5) },
+      { artifacts: [...rows.slice(5), { id: 999, name: 'release-summary', expired: true }] },
+    ];
+    const calls: string[][] = [];
+    const script = cleanup.steps[0].run.match(/^node <<'NODE'\n([\s\S]+)\nNODE\s*$/)?.[1];
+    expect(script).toBeDefined();
+    runInNewContext(script, {
+      process: { env: { GITHUB_REPOSITORY: 'example/agent', GITHUB_RUN_ID: '123', GITHUB_SHA: 'abc' } },
+      require: (module: string) => {
+        expect(module).toBe('node:child_process');
+        return {
+          execFileSync(command: string, args: string[]) {
+            calls.push([command, ...args]);
+            return JSON.stringify(pages);
+          },
+        };
+      },
+    });
+    expect(calls).toEqual([
+      ['gh', 'api', '--paginate', '--slurp', 'repos/example/agent/actions/runs/123/artifacts?per_page=100'],
+      ...temporary.map((_, i) => ['gh', 'api', '--method', 'DELETE', `repos/example/agent/actions/artifacts/${i + 1}`]),
+    ]);
   });
 
   it('checks the final version SHA with the existing full quality and native-security workflows', () => {

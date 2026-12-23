@@ -343,18 +343,25 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
-          set -euo pipefail
-          api="repos/$GITHUB_REPOSITORY/actions"
-          gh api --paginate "$api/runs/$GITHUB_RUN_ID/artifacts?per_page=100" \
-            --jq '.artifacts[] | select(.expired == false) | [.id, .name] | @tsv' > artifacts.tsv
-          while IFS=$'\t' read -r id name; do
-            case "$name" in
-              npm-candidate|release-gates|release-summary|versioned-publication-state|alias-publication-state) ;;
-              docker-basic-amd64|docker-basic-arm64|docker-extended-amd64|docker-extended-arm64) ;;
-              cli-artifact-windows-acceptance|product-usage-windows-acceptance) ;;
-              windows-installer-powershell-"$GITHUB_SHA"|windows-installer-pwsh-"$GITHUB_SHA") ;;
-              e2e-timings-shard-[1-4]-"$GITHUB_SHA") ;;
-              *) continue ;;
-            esac
-            gh api --method DELETE "$api/artifacts/$id"
-          done < artifacts.tsv
+          node <<'NODE'
+          const { execFileSync } = require('node:child_process');
+          const { GITHUB_REPOSITORY, GITHUB_RUN_ID, GITHUB_SHA } = process.env;
+          const api = `repos/${GITHUB_REPOSITORY}/actions`;
+          const temporary = new Set([
+            'npm-candidate', 'release-gates', 'release-summary',
+            'versioned-publication-state', 'alias-publication-state',
+            'docker-basic-amd64', 'docker-basic-arm64', 'docker-extended-amd64', 'docker-extended-arm64',
+            'cli-artifact-windows-acceptance', 'product-usage-windows-acceptance',
+            `windows-installer-powershell-${GITHUB_SHA}`, `windows-installer-pwsh-${GITHUB_SHA}`,
+            ...[1, 2, 3, 4].map(shard => `e2e-timings-shard-${shard}-${GITHUB_SHA}`),
+          ]);
+          const pages = JSON.parse(execFileSync('gh', [
+            'api', '--paginate', '--slurp', `${api}/runs/${GITHUB_RUN_ID}/artifacts?per_page=100`,
+          ], { encoding: 'utf8' }));
+          for (const { artifacts } of pages) {
+            for (const { id, name, expired } of artifacts) {
+              if (expired !== false || !temporary.has(name)) continue;
+              execFileSync('gh', ['api', '--method', 'DELETE', `${api}/artifacts/${id}`], { stdio: 'inherit' });
+            }
+          }
+          NODE
