@@ -9,6 +9,7 @@ import {
 } from '@src/sdk/legacy/client/runtime/legacyOutboundConnection.js';
 import {
   applyModernCatalogCoverage,
+  declinedCatalogChanges,
   ensureModernSubscriptionCoverage,
   type ModernSubscriptionFilter,
 } from '@src/sdk/legacy/client/runtime/modernSubscriptions.js';
@@ -30,6 +31,7 @@ import {
   catalogFeed,
   enqueueOwnedCatalogNotification,
   registerOwnedCatalogConnection,
+  scheduleCatalogRetry,
   setupOwnedResourceNotifications,
 } from './resourceSubscriptions.js';
 
@@ -41,13 +43,15 @@ async function setupCatalogCoverage(
 ): Promise<void> {
   if (connection.status !== ClientStatus.Connected) return;
   const kinds = ['tools', 'resources', 'prompts'] as const;
+  let interrupted: ReturnType<typeof catalogFeed> | undefined;
   if (connection.adapter.protocol?.era === 'modern') {
     const filter: ModernSubscriptionFilter = {};
     for (const kind of kinds) {
       if (inbound.subscriptionListKinds && !inbound.subscriptionListKinds.includes(kind)) continue;
       const capability = connection.capabilities?.[kind];
       if (!capability || typeof capability !== 'object' || Array.isArray(capability)) continue;
-      if (capability.listChanged === true) filter[`${kind}ListChanged`] = true;
+      const retryDeclined = inbound.subscriptionListKinds === undefined && declinedCatalogChanges(connection, kind);
+      if (capability.listChanged === true || retryDeclined) filter[`${kind}ListChanged`] = true;
     }
     if (Object.keys(filter).length) {
       const adapter = connection.adapter;
@@ -58,12 +62,18 @@ async function setupCatalogCoverage(
           if (feed.generation === generation || inbound.subscriptionListKinds) throw error;
         });
         if (feed !== catalogFeed(connection)) throw new Error('Catalog subscription coverage changed');
-        if (accepted && feed.generation === generation)
+        if (feed.generation !== generation) {
+          if (inbound.subscriptionListKinds) throw new Error('Catalog subscription coverage changed');
+          if (!feed.sources.size) interrupted = feed;
+        } else if (accepted) {
           applyModernCatalogCoverage(connection, adapter, filter, accepted);
+        }
       }
     }
   }
   for (const kind of kinds) registerOwnedCatalogConnection(connections, inbound, connection, kind);
+  // A close before the first source attached had no owner to retry for.
+  if (interrupted?.sources.size) scheduleCatalogRetry(interrupted);
 }
 
 /**

@@ -1,6 +1,6 @@
 import type { Client } from '@modelcontextprotocol/client';
 
-import { BackendSleepAdapter } from '@src/core/server/backendSleepAdapter.js';
+import { BackendSleepAdapter, unwrapBackendSleepAdapter } from '@src/core/server/backendSleepAdapter.js';
 import type { OutboundConnection } from '@src/core/types/client.js';
 import { OneMcpProtocolError } from '@src/sdk/contracts/index.js';
 
@@ -96,23 +96,47 @@ export function ensureModernSubscriptionCoverage(
   return Promise.resolve(filter);
 }
 
-/** Publish declined catalog coverage for this exact adapter before narrowing an inbound filter. */
+// Only reverse a downgrade we made on this physical adapter. A replacement
+// capability or an originally unsupported kind must keep its own declaration.
+const declinedChanges = new WeakMap<object, OutboundConnection['adapter']>();
+
+export function declinedCatalogChanges(
+  connection: OutboundConnection,
+  kind: 'tools' | 'resources' | 'prompts',
+): boolean {
+  const capability = connection.capabilities?.[kind];
+  if (!capability || typeof capability !== 'object') return false;
+  return declinedChanges.get(capability) === unwrapBackendSleepAdapter(connection.adapter);
+}
+
+/** Publish negotiated coverage for this exact adapter before narrowing an inbound filter. */
 export function applyModernCatalogCoverage(
   connection: OutboundConnection,
   adapter: OutboundConnection['adapter'],
   requested: ModernSubscriptionFilter,
   honored: ModernSubscriptionFilter,
-): void {
+): ('tools' | 'resources' | 'prompts')[] {
   if (connection.adapter !== adapter) throw new OneMcpProtocolError(-32603, 'Catalog subscription coverage changed');
   const capabilities = { ...connection.capabilities };
+  const restored: ('tools' | 'resources' | 'prompts')[] = [];
   for (const kind of ['tools', 'resources', 'prompts'] as const) {
     const field = `${kind}ListChanged` as const;
-    if (requested[field] !== true || honored[field] === true) continue;
+    if (requested[field] !== true) continue;
     const capability = capabilities[kind];
     if (!capability || typeof capability !== 'object' || Array.isArray(capability)) continue;
-    if (capability.listChanged === true) capabilities[kind] = { ...capability, listChanged: false };
+    if (honored[field] === true) {
+      if (!declinedCatalogChanges(connection, kind)) continue;
+      capabilities[kind] = { ...capability, listChanged: true };
+      restored.push(kind);
+      continue;
+    }
+    if (capability.listChanged !== true) continue;
+    const declined = { ...capability, listChanged: false };
+    declinedChanges.set(declined, unwrapBackendSleepAdapter(adapter));
+    capabilities[kind] = declined;
   }
   connection.capabilities = capabilities;
+  return restored;
 }
 
 export async function openModernSubscription(

@@ -14,6 +14,7 @@ import { buildPublicResourceUri } from '@src/utils/core/resourceUris.js';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { setupClientToServerNotifications } from './notificationHandlers.js';
 import {
   bindOwnedNotificationAuthorization,
   cleanupOwnedResources,
@@ -638,6 +639,103 @@ describe('owned legacy resource subscriptions', () => {
         params: { server: 'backend' },
       });
     }
+  });
+
+  it('recovers when the first stream closes before setup registers its sources', async () => {
+    watchCatalog();
+    upstream.capabilities = { tools: { listChanged: true } };
+    const client = fixture();
+    mocks.coverage
+      .mockImplementationOnce(async () => {
+        loseCatalog();
+        throw new Error('Catalog subscription coverage changed');
+      })
+      .mockResolvedValue({ toolsListChanged: true });
+    await setupClientToServerNotifications(connections, client);
+    await vi.advanceTimersByTimeAsync(999);
+    expect(mocks.coverage).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(mocks.coverage).toHaveBeenCalledTimes(2);
+    expect(client.adapter.notify).toHaveBeenCalledExactlyOnceWith({
+      method: 'notifications/tools/list_changed',
+      params: { server: 'backend' },
+    });
+    expect(client.adapter.close).not.toHaveBeenCalled();
+  });
+
+  it('restores only previously declared changes on a later stream with the same adapter', async () => {
+    const clients = [fixture(), fixture()];
+    watchCatalog(...clients);
+    upstream.capabilities = { ...upstream.capabilities, prompts: { listChanged: false } };
+    mocks.coverage.mockResolvedValueOnce({ toolsListChanged: true }).mockResolvedValue({
+      toolsListChanged: true,
+      resourcesListChanged: true,
+      promptsListChanged: true,
+    });
+    loseCatalog();
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(upstream.capabilities?.resources).toEqual({ listChanged: false, subscribe: true });
+    for (const client of clients) {
+      enqueueOwnedCatalogNotification(connections, client, upstream, {
+        method: 'notifications/resources/list_changed',
+      });
+    }
+    await vi.advanceTimersByTimeAsync(1000);
+    for (const client of clients) expect(client.adapter.notify).toHaveBeenCalledOnce();
+    loseCatalog();
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(mocks.coverage).toHaveBeenCalledTimes(2);
+    expect(upstream.capabilities?.resources).toEqual({ listChanged: true, subscribe: true });
+    expect(upstream.capabilities?.prompts).toEqual({ listChanged: false });
+    for (const client of clients) {
+      expect(client.adapter.notify).toHaveBeenCalledTimes(3);
+      expect(client.adapter.notify).toHaveBeenCalledWith({
+        method: 'notifications/resources/list_changed',
+        params: { server: 'backend' },
+      });
+    }
+  });
+
+  it('renegotiates a declined list for the next ordinary client after the last owner leaves', async () => {
+    watchCatalog();
+    upstream.capabilities = { tools: { listChanged: true } };
+    mocks.coverage.mockResolvedValueOnce({}).mockResolvedValue({ toolsListChanged: true });
+    const first = fixture();
+    await setupClientToServerNotifications(connections, first);
+    expect(upstream.capabilities.tools).toEqual({ listChanged: false });
+    await cleanupOwnedResources(first);
+    loseCatalog();
+    const next = fixture();
+    await setupClientToServerNotifications(connections, next);
+    expect(mocks.coverage).toHaveBeenCalledTimes(2);
+    expect(upstream.capabilities.tools).toEqual({ listChanged: true });
+    enqueueOwnedCatalogNotification(connections, next, upstream, { method: 'notifications/tools/list_changed' });
+    await vi.advanceTimersByTimeAsync(1);
+    expect(next.adapter.notify).toHaveBeenCalledOnce();
+    expect(first.adapter.notify).not.toHaveBeenCalled();
+  });
+
+  it('does not carry a declined kind to an explicit listener or a replacement adapter', async () => {
+    const ordinary = fixture();
+    watchCatalog(ordinary);
+    mocks.coverage.mockResolvedValueOnce({ toolsListChanged: true }).mockResolvedValue({
+      toolsListChanged: true,
+      resourcesListChanged: true,
+    });
+    loseCatalog();
+    await vi.advanceTimersByTimeAsync(1000);
+    const explicit = Object.assign(fixture(), { subscriptionListKinds: ['resources'] as const });
+    registerOwnedCatalogConnection(connections, explicit, upstream, 'resources');
+    loseCatalog();
+    expect(explicit.adapter.close).not.toHaveBeenCalled();
+    mocks.notification.mockClear();
+    Object.assign(upstream, { adapter: { ...upstream.adapter } });
+    await vi.advanceTimersByTimeAsync(1000);
+    registerOwnedCatalogConnection(connections, ordinary, upstream, 'tools');
+    loseCatalog();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(mocks.coverage).toHaveBeenCalledTimes(2);
+    expect(upstream.capabilities?.resources).toEqual({ listChanged: false, subscribe: true });
   });
 
   it('keeps a connecting peer out of catch-up delivery', async () => {

@@ -36,6 +36,7 @@ import {
 import {
   applyModernCatalogCoverage,
   ensureModernSubscriptionCoverage,
+  type ModernSubscriptionFilter,
   type ModernSubscriptionHandle,
   openModernSubscription,
 } from '@src/sdk/legacy/client/runtime/modernSubscriptions.js';
@@ -202,13 +203,17 @@ function attached(source: CatalogSource): boolean {
   return !source.feed || catalogFeed(source.connection) === source.feed;
 }
 
+export function scheduleCatalogRetry(feed: CatalogFeed): void {
+  feed.retryAt = Date.now() + (CATALOG_RETRY_DELAYS[feed.attempts] ?? Infinity);
+}
+
 function loseCatalog(connection: LegacyOutboundConnection): void {
   const feed = catalogFeed(connection);
   feed.generation++;
   // A stream closing immediately after acknowledgement must not reset the budget.
   if (feed.restoredAt !== undefined && Date.now() - feed.restoredAt >= 30_000) feed.attempts = 0;
   feed.restoredAt = undefined;
-  feed.retryAt = Date.now() + (CATALOG_RETRY_DELAYS[feed.attempts] ?? Infinity);
+  scheduleCatalogRetry(feed);
   feed.opening?.abort();
   feed.opening = undefined;
   if (!feed.sources.size) feed.retryAt = undefined;
@@ -242,6 +247,37 @@ async function refreshRecoveredCatalog(sources: CatalogSource[], signal: AbortSi
   }
 }
 
+// A declined source may already have been detached by the monitor. Rebind
+// under each ordinary owner's visibility before the catch-up refresh.
+function applyRecoveredCoverage(
+  sources: CatalogSource[],
+  requested: ModernSubscriptionFilter,
+  accepted: ModernSubscriptionFilter,
+): void {
+  const recipients = new Map<LegacyOutboundConnection, Set<Owner>>();
+  for (const { connection, owner } of sources) {
+    const clients = recipients.get(connection) ?? new Set<Owner>();
+    clients.add(owner);
+    recipients.set(connection, clients);
+  }
+  for (const [connection, clients] of recipients) {
+    const restored = applyModernCatalogCoverage(connection, connection.adapter, requested, accepted);
+    reportCatalogCoverageLoss(connection.adapter);
+    if (!restored.length) continue;
+    for (const owner of clients) {
+      if (owner.closed || owner.inbound.subscriptionListKinds !== undefined) continue;
+      const rebind = () => {
+        for (const kind of restored) {
+          if (!owner.catalogKinds.has(kind)) continue;
+          registerOwnedCatalogConnection(owner.connections, owner.inbound, connection, kind);
+        }
+      };
+      if (owner.binding) withProjectBinding(owner.binding.bindingId, owner.binding.context, rebind);
+      else rebind();
+    }
+  }
+}
+
 /** Called by the existing authorized owner monitor, never by the delivery queue. */
 async function recoverCatalog(source: CatalogSource, feed: CatalogFeed): Promise<void> {
   const adapter = unwrapBackendSleepAdapter(source.adapter);
@@ -260,11 +296,10 @@ async function recoverCatalog(source: CatalogSource, feed: CatalogFeed): Promise
       return;
     }
     // Discard snapshots built during the gap before notifying any recipient.
-    for (const connection of new Set(current.map((entry) => entry.connection))) {
-      applyModernCatalogCoverage(connection, connection.adapter, filter, accepted);
-      reportCatalogCoverageLoss(connection.adapter);
-    }
-    const acknowledged = current.filter((entry) => accepted[`${entry.kind}ListChanged` as const] === true);
+    applyRecoveredCoverage(current, filter, accepted);
+    const acknowledged = Array.from(feed.sources).filter(
+      (entry) => attached(entry) && accepted[`${entry.kind}ListChanged` as const] === true,
+    );
     const generation = feed.generation;
     await refreshRecoveredCatalog(acknowledged, opening.signal);
     if (feed.opening !== opening) return;
@@ -287,7 +322,7 @@ async function recoverCatalog(source: CatalogSource, feed: CatalogFeed): Promise
     if (feed.opening !== opening) return;
     opening.abort();
     reportCatalogCoverageLoss(source.adapter);
-    feed.retryAt = Date.now() + (CATALOG_RETRY_DELAYS[feed.attempts] ?? Infinity);
+    scheduleCatalogRetry(feed);
   } finally {
     if (feed.opening === opening) feed.opening = undefined;
   }

@@ -563,7 +563,7 @@ Exceeding either limit cancels the stream and closes that connection. The failed
 
 If a modern backend loses its catalog notification stream, ordinary Streamable HTTP sessions can still discover and call tools on healthy backends. An explicit subscription that loses a requested catalog stream ends. Resource-only subscriptions stay open.
 
-1MCP shares up to four recovery attempts across clients of the affected backend. After recovery it refreshes the catalog and sends change notifications for the lists the backend accepted. If recovery fails, request a fresh list before relying on cached results.
+1MCP shares up to four recovery attempts across clients of the affected backend. After recovery it refreshes the catalog and sends change notifications only for lists the backend accepted. Ordinary sessions receive no separate warning if retries run out or the backend declines notifications for a list. When freshness matters, request that list again before using cached results.
 
 ## Hot-Reloading
 
