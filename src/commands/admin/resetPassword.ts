@@ -50,6 +50,12 @@ export async function adminResetPasswordCommand(
       'Enter the new password only at the hidden terminal prompts; --password is unsupported',
     );
   }
+  if (options.config && options['config-dir']) {
+    throw new AdminCommandError(
+      'validation_admin_recovery_scope_ambiguous',
+      'Password recovery requires exactly one scope selector. Clear inherited ONE_MCP_CONFIG or ONE_MCP_CONFIG_DIR, then use only --config or --config-dir.',
+    );
+  }
   const username = options.username?.trim();
   if (!username) {
     throw new AdminCommandError('validation_missing_input', 'Missing existing Admin username; use --username <name>');

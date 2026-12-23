@@ -114,6 +114,7 @@ describe('offline Admin password recovery', () => {
     [{ password: newPassword }, 'credential_password_argument_unsupported'],
     [{ username: '' }, 'validation_missing_input'],
     [{ username: 'unknown' }, 'admin_account_not_found'],
+    [{ config: '/different-scope/mcp.json' }, 'validation_admin_recovery_scope_ambiguous'],
     [{ _: ['admin', 'reset-password', newPassword] }, 'validation_admin_recovery_arguments'],
     [{ '--': [newPassword] }, 'validation_admin_recovery_arguments'],
   ])('rejects unsupported input without a credential write', async (options, code) => {
@@ -141,6 +142,35 @@ describe('offline Admin password recovery', () => {
     await expect(reset()).rejects.toThrow('identity is missing or unreadable');
     expect(fs.existsSync(path.join(scope, 'runtime-identity.json'))).toBe(false);
   });
+
+  it('rejects reuse only during recovery without changing credentials or sessions', async () => {
+    const session = await service.login({ username: 'operator', password: oldPassword });
+    const before = fs.readFileSync(statePath, 'utf8');
+    await expect(reset({}, { password: oldPassword, confirmation: oldPassword })).rejects.toMatchObject({
+      code: 'admin_password_reused',
+    });
+    expect(fs.readFileSync(statePath, 'utf8')).toBe(before);
+    expect(service.validateSession(session.sessionToken)).not.toBeNull();
+    await expect(service.changePassword(session.account.id, oldPassword)).resolves.toMatchObject({
+      id: session.account.id,
+    });
+  });
+
+  it.skipIf(process.platform === 'win32')(
+    'refuses recovery as a different file owner before replacing service state',
+    async () => {
+      const before = fs.readFileSync(statePath, 'utf8');
+      const statSync = fs.statSync.bind(fs);
+      vi.spyOn(fs, 'statSync').mockImplementation(((file: fs.PathLike) => {
+        const stat = statSync(file);
+        if (String(file) === statePath) Object.defineProperty(stat, 'uid', { value: (process.geteuid?.() ?? 0) + 1 });
+        return stat;
+      }) as typeof fs.statSync);
+      await expect(reset()).rejects.toMatchObject({ code: 'admin_state_owner_mismatch' });
+      expect(fs.readFileSync(statePath, 'utf8')).toBe(before);
+      expect(fs.existsSync(path.join(scope, 'runtime.owner'))).toBe(false);
+    },
+  );
 
   it('refuses disabled accounts and corrupt state without exposing contents', async () => {
     const account = (await service.login({ username: 'operator', password: oldPassword })).account;

@@ -353,6 +353,21 @@ export class AdminIdentityService {
         'Admin Account is disabled; password recovery cannot re-enable it',
       );
     }
+    if (process.platform !== 'win32') {
+      const uid = process.geteuid?.();
+      if (uid === undefined || fs.statSync(this.stateFilePath()).uid !== uid) {
+        throw new AdminIdentityError(
+          'admin_state_owner_mismatch',
+          'Run password recovery as the Admin state file owner (the runtime service user) to preserve service access.',
+        );
+      }
+    }
+    if (await this.verifyPassword(password, account.passwordHash)) {
+      throw new AdminIdentityError(
+        'admin_password_reused',
+        'Choose a new Admin password that differs from the current password. Credentials and sessions were not changed.',
+      );
+    }
     return this.changePassword(account.id, password);
   }
 

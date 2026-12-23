@@ -19,7 +19,7 @@ os.close(slave)
 output = b""
 stage = 0
 try:
-    deadline = time.monotonic() + 20
+    deadline = time.monotonic() + request.get("timeoutSeconds", 20)
     while time.monotonic() < deadline:
         if select.select([master], [], [], 0.1)[0]:
             try:
@@ -41,9 +41,16 @@ try:
             value = b"\x03" if request.get("cancel") else request["confirmation"].encode() + b"\r"
             os.write(master, value)
             stage = 2
-    if child.poll() is None:
+    try:
+        code = child.wait(timeout=max(0.01, deadline - time.monotonic()))
+    except subprocess.TimeoutExpired:
         child.kill()
-    code = child.wait(timeout=5)
+        child.wait(timeout=5)
+        diagnostic = output.decode(errors="replace")
+        for secret in (request.get("password"), request.get("confirmation")):
+            if secret:
+                diagnostic = diagnostic.replace(secret, "[REDACTED]")
+        raise RuntimeError("Admin recovery CLI exceeded terminal deadline. Captured output: " + diagnostic) from None
     print(json.dumps({"exitCode": code, "output": output.decode(errors="replace"), "prompts": stage}))
 finally:
     os.close(master)

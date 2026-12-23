@@ -25,7 +25,12 @@ describe('built CLI Admin recovery', () => {
     scope = environment.getConfigDir();
     const home = path.join(environment.getTempDir(), 'home');
     fs.mkdirSync(home);
-    env = createTestProcessEnvironment({ ...environment.getEnvironmentVariables(), HOME: home, USERPROFILE: home });
+    env = createTestProcessEnvironment({
+      ...environment.getEnvironmentVariables(),
+      ONE_MCP_CONFIG: '',
+      HOME: home,
+      USERPROFILE: home,
+    });
     runner = new CliTestRunner(environment);
     processes = new TestProcessManager();
   });
@@ -66,6 +71,65 @@ describe('built CLI Admin recovery', () => {
     expect(fs.existsSync(path.join(scope, 'runtime-identity.json'))).toBe(false);
   });
 
+  it('rejects conflicting inherited scope selectors before changing either scope', async () => {
+    expect((await command('bootstrap', ['--username', 'operator', '--password', oldPassword])).exitCode).toBe(0);
+    const otherScope = path.join(environment.getTempDir(), 'other-config');
+    fs.mkdirSync(otherScope);
+    fs.copyFileSync(environment.getConfigPath(), path.join(otherScope, 'mcp.json'));
+    const otherBootstrap = await runner.runCommand('admin', 'bootstrap', {
+      args: ['--config-dir', otherScope, '--username', 'operator', '--password', oldPassword],
+      envOverrides: env as Record<string, string>,
+    });
+    expect(otherBootstrap.exitCode).toBe(0);
+    const snapshots = [scope, otherScope].map((directory) => {
+      const file = path.join(
+        directory,
+        'admin',
+        fs.readdirSync(path.join(directory, 'admin')).find((name) => name.startsWith('admin-state-'))!,
+      );
+      return { file, content: fs.readFileSync(file, 'utf8') };
+    });
+    const selections: Array<{ args: string[]; inherited: Record<string, string> }> = [
+      { args: ['--config-dir', otherScope], inherited: { ONE_MCP_CONFIG: path.join(scope, 'mcp.json') } },
+      { args: ['--config', path.join(otherScope, 'mcp.json')], inherited: { ONE_MCP_CONFIG_DIR: scope } },
+    ];
+    for (const selection of selections) {
+      const result = await runner.runCommand('admin', 'reset-password', {
+        args: [...selection.args, '--username', 'operator', '--json'],
+        envOverrides: { ...env, ...selection.inherited } as Record<string, string>,
+      });
+      expect(result.exitCode).toBe(2);
+      expect(JSON.parse(result.stdout).error.code).toBe('validation_admin_recovery_scope_ambiguous');
+      for (const snapshot of snapshots) expect(fs.readFileSync(snapshot.file, 'utf8')).toBe(snapshot.content);
+    }
+    const fileOnly = await runner.runCommand('admin', 'reset-password', {
+      args: ['--config', path.join(otherScope, 'mcp.json'), '--username', 'operator', '--json'],
+      envOverrides: { ...env, ONE_MCP_CONFIG_DIR: '' } as Record<string, string>,
+    });
+    expect(JSON.parse(fileOnly.stdout).error.code).toBe('credential_interactive_required');
+  });
+
+  it.skipIf(process.platform === 'win32')(
+    'fails terminal harness timeouts and redacts captured passwords',
+    async () => {
+      const hangingCli = path.join(environment.getTempDir(), 'hanging-cli.mjs');
+      fs.writeFileSync(
+        hangingCli,
+        `console.error(${JSON.stringify('exclusive offline ownership ' + newPassword)}); setInterval(() => {}, 1000);`,
+      );
+      let failure: Error | undefined;
+      try {
+        await runTerminal('hang', { cli: hangingCli, timeoutSeconds: 2 });
+      } catch (error) {
+        failure = error as Error;
+      }
+      expect(failure?.message).toContain('exceeded terminal deadline');
+      expect(failure?.message).toContain('exclusive offline ownership');
+      expect(failure?.message).toContain('[REDACTED]');
+      expect(failure?.message).not.toContain(newPassword);
+    },
+  );
+
   it.skipIf(process.platform === 'win32')(
     'recovers through hidden terminal prompts, restarts and verifies browser and CLI sessions',
     async () => {
@@ -95,7 +159,7 @@ describe('built CLI Admin recovery', () => {
       expect(initialLogin.exitCode, initialLogin.stderr + initialLogin.stdout).toBe(0);
       const active = await runTerminal('active');
       expect(active.prompts).toBe(0);
-      expect(active.exitCode).not.toBe(0);
+      expect(active.exitCode).toBe(1);
       expect(active.output).toContain('exclusive offline ownership');
       await processes.stopProcess(first.id);
       const statePath = path.join(
@@ -104,7 +168,7 @@ describe('built CLI Admin recovery', () => {
         fs.readdirSync(path.join(scope, 'admin')).find((file) => file.startsWith('admin-state-'))!,
       );
       const before = fs.readFileSync(statePath, 'utf8');
-      for (const mode of ['cancel', 'mismatch', 'success']) {
+      for (const mode of ['cancel', 'mismatch', 'reuse', 'success']) {
         const terminal = await runTerminal(mode);
         expect(terminal.prompts).toBe(2);
         expect(terminal.output).not.toContain(newPassword);
@@ -168,7 +232,10 @@ describe('built CLI Admin recovery', () => {
     throw new Error('Isolated runtime did not become ready');
   }
 
-  async function runTerminal(mode: string): Promise<{ exitCode: number; output: string; prompts: number }> {
+  async function runTerminal(
+    mode: string,
+    requestOverrides: Record<string, unknown> = {},
+  ): Promise<{ exitCode: number; output: string; prompts: number }> {
     const child = spawn('python3', [path.join(process.cwd(), 'test/e2e/fixtures/admin-recovery-terminal.py')], {
       env,
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -186,18 +253,22 @@ describe('built CLI Admin recovery', () => {
       child.once('close', resolve);
     });
     const timeout = setTimeout(() => child.kill('SIGKILL'), 30_000);
+    const password = mode === 'reuse' ? oldPassword : newPassword;
+    const confirmation = mode === 'mismatch' ? password + 'different' : password;
     child.stdin.end(
       JSON.stringify({
         node: process.execPath,
         cli,
         configDir: scope,
-        password: newPassword,
-        confirmation: mode === 'mismatch' ? newPassword + 'different' : newPassword,
+        password,
+        confirmation,
         cancel: mode === 'cancel',
+        ...requestOverrides,
       }),
     );
     try {
-      expect(await completion, errors).toBe(0);
+      const code = await completion;
+      if (code !== 0) throw new Error(`Terminal fixture failed (${code}): ${errors}`);
       return JSON.parse(output);
     } finally {
       clearTimeout(timeout);
