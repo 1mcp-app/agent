@@ -559,6 +559,12 @@ Exceeding either limit cancels the stream and closes that connection. The failed
 
 ---
 
+## Catalog notification interruptions
+
+If a modern backend loses its catalog notification stream, ordinary Streamable HTTP sessions can still discover and call tools on healthy backends. An explicit subscription that loses a requested catalog stream ends. Resource-only subscriptions stay open.
+
+1MCP shares up to four recovery attempts across clients of the affected backend. After recovery it refreshes the catalog and sends change notifications for the lists the backend accepted. If recovery fails, request a fresh list before relying on cached results.
+
 ## Hot-Reloading
 
 The agent supports hot-reloading of the configuration file. If you modify the JSON file while the agent is running, it will automatically apply the new configuration without a restart.

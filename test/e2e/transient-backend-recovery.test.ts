@@ -3,7 +3,7 @@ import { createMcpHandler, Server } from '@modelcontextprotocol/server';
 
 import { type ChildProcess, spawn } from 'node:child_process';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
-import { createServer, type Server as HttpServer } from 'node:http';
+import { createServer, type Server as HttpServer, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -11,8 +11,9 @@ import { setTimeout as delay } from 'node:timers/promises';
 
 import { Client } from '@src/sdk/legacy/client/index.js';
 import { StreamableHTTPClientTransport } from '@src/sdk/legacy/client/streamableHttp.js';
+import { ToolListChangedNotificationSchema } from '@src/sdk/legacy/types.js';
 
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { createTestProcessEnvironment } from '../../scripts/test-process-environment.mjs';
 
@@ -91,14 +92,19 @@ async function until<T>(read: () => Promise<T>, accept: (value: T) => boolean, t
   return value;
 }
 
-async function startRuntime(backendPort: number, backgroundRetry: boolean): Promise<string> {
+async function startRuntime(backendPort: number, backgroundRetry: boolean, changingPort?: number): Promise<string> {
   const directory = await mkdtemp(join(tmpdir(), '1mcp-transient-backend-'));
   cleanups.push(() => rm(directory, { recursive: true, force: true }));
   const home = join(directory, 'home');
   await mkdir(home);
   await writeFile(
     join(directory, 'mcp.json'),
-    JSON.stringify({ mcpServers: { late: { type: 'streamableHttp', url: `http://127.0.0.1:${backendPort}/mcp` } } }),
+    JSON.stringify({
+      mcpServers: {
+        late: { type: 'streamableHttp', url: `http://127.0.0.1:${backendPort}/mcp` },
+        changing: changingPort ? { type: 'streamableHttp', url: `http://127.0.0.1:${changingPort}/mcp` } : undefined,
+      },
+    }),
   );
   const port = await freePort();
   const child = spawn(
@@ -203,4 +209,93 @@ describe('backend that is not listening when the runtime starts', () => {
     await delay(3500);
     expect(await health(origin)).toMatchObject({ healthy: 0, unhealthy: 1 });
   }, 60_000);
+});
+
+describe('modern catalog stream interruption', () => {
+  it('keeps both HTTP sessions usable and publishes a change missed during the gap', async () => {
+    let tool = 'original';
+    const lists: string[] = [];
+    const handler = createMcpHandler(
+      () => {
+        const server = new Server(
+          { name: 'changing', version: '1' },
+          { capabilities: { tools: { listChanged: true } } },
+        );
+        server.setRequestHandler('tools/list', async () => {
+          lists.push(tool);
+          return { tools: [{ name: tool, inputSchema: { type: 'object', properties: {} } }] };
+        });
+        return server;
+      },
+      { legacy: 'reject' },
+    );
+    const serve = toNodeHandler(handler);
+    const streams: ServerResponse[] = [];
+    let resume!: () => void;
+    const paused = new Promise<void>((resolve) => {
+      resume = resolve;
+    });
+    const changing = createServer(async (request, response) => {
+      if (request.headers['mcp-method'] === 'subscriptions/listen') {
+        streams.push(response);
+        if (streams.length > 1) await paused;
+      }
+      await serve(request, response);
+    });
+    await new Promise<void>((done) => changing.listen(0, '127.0.0.1', done));
+    cleanups.push(async () => {
+      resume();
+      changing.closeAllConnections();
+      await new Promise<void>((done) => changing.close(() => done()));
+      await handler.close();
+    });
+    const healthyPort = await freePort();
+    await startLateBackend(healthyPort);
+    const origin = await startRuntime(healthyPort, false, (changing.address() as AddressInfo).port);
+    expect(
+      await until(
+        () => health(origin),
+        (state) => state?.healthy === 2,
+        15_000,
+      ),
+    ).toMatchObject({ healthy: 2 });
+    const owners = await Promise.all(
+      [0, 1].map(async (index) => {
+        const client = new Client({ name: `owner-${index}`, version: '1' });
+        const transport = new StreamableHTTPClientTransport(new URL(`${origin}/mcp`));
+        const notes: string[] = [];
+        client.setNotificationHandler(ToolListChangedNotificationSchema, (note) => {
+          notes.push(note.method);
+        });
+        await client.connect(transport);
+        cleanups.push(() => client.close());
+        const session = transport.sessionId;
+        expect(session).toBeTruthy();
+        expect((await client.listTools()).tools.some((entry) => entry.name.endsWith('original'))).toBe(true);
+        return { client, transport, session, notes };
+      }),
+    );
+    expect(owners[0].session).not.toBe(owners[1].session);
+    expect(streams).toHaveLength(1);
+    streams[0].end();
+    await vi.waitFor(() => expect(streams).toHaveLength(2), { timeout: 5_000 });
+    for (const { client, notes } of owners) {
+      const ping = (await client.listTools()).tools.find((entry) => entry.name.endsWith('ping'));
+      expect(ping).toBeDefined();
+      await expect(client.callTool({ name: ping!.name, arguments: {} })).resolves.toMatchObject({
+        content: [{ type: 'text', text: 'pong' }],
+      });
+      notes.length = 0;
+    }
+    // No list_changed event is available for this edit. Recovery must publish the missed change.
+    tool = 'changed';
+    resume();
+    for (const { client, transport, session, notes } of owners) {
+      await vi.waitFor(() => expect(notes).toContain('notifications/tools/list_changed'), { timeout: 5_000 });
+      expect(lists).toContain('changed');
+      expect((await client.listTools()).tools.some((entry) => entry.name.endsWith('changed'))).toBe(true);
+      expect(transport.sessionId).toBe(session);
+    }
+    expect(streams).toHaveLength(2);
+  }, 45_000);
 });

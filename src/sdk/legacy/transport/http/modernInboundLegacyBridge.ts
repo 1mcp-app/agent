@@ -18,6 +18,7 @@ import {
   applyModernCatalogCoverage,
   ensureModernSubscriptionCoverage,
 } from '@src/sdk/legacy/client/runtime/modernSubscriptions.js';
+import { catalogFeed } from '@src/sdk/legacy/server/protocol/resourceSubscriptions.js';
 import {
   ClientCapabilitiesSchema,
   CreateMessageRequestSchema,
@@ -207,7 +208,18 @@ async function prepareCatalogFilter(
       }
       const adapter = connection.adapter;
       const requested = { [field]: true };
+      // A new explicit listener must not open another stream during shared backoff.
+      const feed = catalogFeed(connection);
+      if (feed.retryAt !== undefined) {
+        supported = false;
+        break;
+      }
+      const generation = feed.generation;
       const honored = await ensureModernSubscriptionCoverage(adapter, requested);
+      if (catalogFeed(connection) !== feed || feed.generation !== generation) {
+        supported = false;
+        break;
+      }
       applyModernCatalogCoverage(connection, adapter, requested, honored);
       if (honored[field] !== true) {
         supported = false;

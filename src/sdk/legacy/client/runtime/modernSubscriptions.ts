@@ -38,7 +38,7 @@ interface State {
   client: Client;
   entries: Map<string | number, Entry>;
   opening?: Entry;
-  coverage: (filter: ModernSubscriptionFilter) => Promise<ModernSubscriptionFilter>;
+  coverage: (filter: ModernSubscriptionFilter, signal?: AbortSignal) => Promise<ModernSubscriptionFilter>;
 }
 const states = new WeakMap<object, State>();
 
@@ -88,11 +88,12 @@ export function registerModernSubscriptions(
 export function ensureModernSubscriptionCoverage(
   connection: object,
   filter: ModernSubscriptionFilter,
+  signal?: AbortSignal,
 ): Promise<ModernSubscriptionFilter> {
-  return (
-    states.get(connection instanceof BackendSleepAdapter ? connection.current : connection)?.coverage(filter) ??
-    Promise.resolve(filter)
-  );
+  const state = states.get(connection instanceof BackendSleepAdapter ? connection.current : connection);
+  if (state) return state.coverage(filter, signal);
+  if (signal) return Promise.reject(new OneMcpProtocolError(-32601, 'Modern subscriptions are unavailable'));
+  return Promise.resolve(filter);
 }
 
 /** Publish declined catalog coverage for this exact adapter before narrowing an inbound filter. */
@@ -109,7 +110,7 @@ export function applyModernCatalogCoverage(
     if (requested[field] !== true || honored[field] === true) continue;
     const capability = capabilities[kind];
     if (!capability || typeof capability !== 'object' || Array.isArray(capability)) continue;
-    capabilities[kind] = { ...capability, listChanged: false };
+    if (capability.listChanged === true) capabilities[kind] = { ...capability, listChanged: false };
   }
   connection.capabilities = capabilities;
 }

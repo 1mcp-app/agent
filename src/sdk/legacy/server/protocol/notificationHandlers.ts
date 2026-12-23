@@ -27,6 +27,7 @@ import {
 } from './requestInteractionScope.js';
 import {
   bindOwnedCatalogRefresh,
+  catalogFeed,
   enqueueOwnedCatalogNotification,
   registerOwnedCatalogConnection,
   setupOwnedResourceNotifications,
@@ -50,8 +51,16 @@ async function setupCatalogCoverage(
     }
     if (Object.keys(filter).length) {
       const adapter = connection.adapter;
-      const accepted = await ensureModernSubscriptionCoverage(adapter, filter);
-      applyModernCatalogCoverage(connection, adapter, filter, accepted);
+      const feed = catalogFeed(connection);
+      if (feed.retryAt === undefined) {
+        const generation = feed.generation;
+        const accepted = await ensureModernSubscriptionCoverage(adapter, filter).catch((error: unknown) => {
+          if (feed.generation === generation || inbound.subscriptionListKinds) throw error;
+        });
+        if (feed !== catalogFeed(connection)) throw new Error('Catalog subscription coverage changed');
+        if (accepted && feed.generation === generation)
+          applyModernCatalogCoverage(connection, adapter, filter, accepted);
+      }
     }
   }
   for (const kind of kinds) registerOwnedCatalogConnection(connections, inbound, connection, kind);
