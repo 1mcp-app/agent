@@ -58,9 +58,13 @@ try {
     $target = GetCheckedFile $replacementPath
     if ('${action}' -eq 'prepare') {
       if ($target.Length -ne 0) { throw 'populated' }
-      $copy = [Security.AccessControl.FileSecurity]::new()
-      $copy.SetSecurityDescriptorSddlForm($expected, $sections)
-      $target.SetAccessControl($copy)
+      # Siblings normally inherit the same ACL. Reapplying inherited access
+      # rules can change their inheritance flags even when no change is needed.
+      if ((Descriptor $target) -cne $expected) {
+        $copy = [Security.AccessControl.FileSecurity]::new()
+        $copy.SetSecurityDescriptorSddlForm($expected, $sections)
+        $target.SetAccessControl($copy)
+      }
     }
     if ((Descriptor $source) -cne $expected -or (Descriptor $target) -cne $expected) { throw 'changed' }
   }
