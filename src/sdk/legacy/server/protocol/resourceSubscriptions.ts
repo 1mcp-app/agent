@@ -121,8 +121,10 @@ interface CatalogFeed {
   sources: Set<CatalogSource>;
   restoring?: Set<CatalogSource['kind']>;
   generation: number;
+  refreshRevision: number;
   attempts: number;
-  retryAt?: number;
+  retryAt?: number | 'exhausted';
+  explicitRetry?: Promise<void>;
   opening?: AbortController;
   restoredAt?: number;
 }
@@ -181,7 +183,7 @@ export function catalogFeed(connection: LegacyOutboundConnection): CatalogFeed {
   const adapter = unwrapBackendSleepAdapter(connection.adapter);
   let feed = catalogFeeds.get(adapter);
   if (!feed) {
-    feed = { sources: new Set(), generation: 0, attempts: 0 };
+    feed = { sources: new Set(), generation: 0, refreshRevision: 0, attempts: 0 };
     catalogFeeds.set(adapter, feed);
   }
   return feed;
@@ -194,6 +196,7 @@ function detachCatalog(source: CatalogSource): void {
   if (feed.sources.size) return;
   feed.opening?.abort();
   feed.opening = undefined;
+  feed.explicitRetry = undefined;
   feed.retryAt = undefined;
   feed.restoring = undefined;
   feed.attempts = 0;
@@ -207,7 +210,26 @@ function attached(source: CatalogSource): boolean {
 }
 
 export function scheduleCatalogRetry(feed: CatalogFeed): void {
-  feed.retryAt = Date.now() + (CATALOG_RETRY_DELAYS[feed.attempts] ?? Infinity);
+  const delay = CATALOG_RETRY_DELAYS[feed.attempts];
+  feed.retryAt = delay === undefined ? 'exhausted' : Date.now() + delay;
+}
+
+/** Share one client-initiated attempt without refilling the automatic retry budget. */
+export function retryExhaustedCatalog(
+  connection: LegacyOutboundConnection,
+  kind: CatalogSource['kind'],
+): Promise<void> | undefined {
+  const feed = catalogFeed(connection);
+  if (feed.explicitRetry) return feed.explicitRetry;
+  if (feed.retryAt !== 'exhausted' || feed.opening) return;
+  if (!supportsListChanged(connection, kind) && !declinedCatalogChanges(connection, kind)) return;
+  const source = Array.from(feed.sources).find(hasCatalogInterest);
+  if (!source) return;
+  const retry = recoverCatalog(source, feed).finally(() => {
+    if (feed.explicitRetry === retry) feed.explicitRetry = undefined;
+  });
+  feed.explicitRetry = retry;
+  return retry;
 }
 
 function loseCatalog(connection: LegacyOutboundConnection): void {
@@ -220,6 +242,7 @@ function loseCatalog(connection: LegacyOutboundConnection): void {
   scheduleCatalogRetry(feed);
   feed.opening?.abort();
   feed.opening = undefined;
+  feed.explicitRetry = undefined;
   if (!feed.sources.size) feed.retryAt = undefined;
   for (const source of Array.from(feed.sources)) {
     if (!attached(source)) continue;
@@ -353,14 +376,14 @@ async function recoverCatalog(source: CatalogSource, feed: CatalogFeed, restored
       }
       acknowledged = current.filter(isAccepted);
     }
-    const generation = feed.generation;
+    const revision = feed.refreshRevision;
     await refreshRecoveredCatalog(acknowledged, opening.signal);
     if (feed.opening !== opening) return;
     if (stopped() || !Array.from(feed.sources).some(attached)) {
       opening.abort();
       return;
     }
-    if (generation !== feed.generation) throw new Error('Catalog changed during refresh');
+    if (revision !== feed.refreshRevision) throw new Error('Catalog changed during refresh');
     const recipients = feed.restoring ? acknowledged : feed.sources;
     feed.retryAt = undefined;
     feed.restoring = undefined;
@@ -732,7 +755,7 @@ function monitorOwner(owner: Owner): void {
       if (owner.closed) return;
       for (const source of owner.catalogs.values()) {
         const feed = source.feed;
-        if (!feed || feed.retryAt === undefined || feed.opening || Date.now() < feed.retryAt) continue;
+        if (typeof feed?.retryAt !== 'number' || feed.opening || Date.now() < feed.retryAt) continue;
         if (hasCatalogInterest(source)) void recoverCatalog(source, feed);
       }
       const watches = Array.from(owner.watches.values()).filter((watch) => watch.active && watch.connection);
@@ -947,8 +970,8 @@ function enqueueCatalogSource(source: CatalogSource, notification: Update): void
   const { owner, feed } = source;
   if (feed && !supportsListChanged(source.connection, source.kind)) return;
   if (feed?.retryAt !== undefined && (!feed.restoring || feed.restoring.has(source.kind))) {
-    // A list change racing the refresh can make its in-flight response obsolete.
-    if (feed.opening) feed.generation++;
+    // Invalidate the snapshot, not queued events for lists that stayed live.
+    if (feed.opening) feed.refreshRevision++;
     return;
   }
   const generation = feed?.generation;

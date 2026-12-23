@@ -18,7 +18,7 @@ import {
   applyModernCatalogCoverage,
   ensureModernSubscriptionCoverage,
 } from '@src/sdk/legacy/client/runtime/modernSubscriptions.js';
-import { catalogFeed } from '@src/sdk/legacy/server/protocol/resourceSubscriptions.js';
+import { catalogFeed, retryExhaustedCatalog } from '@src/sdk/legacy/server/protocol/resourceSubscriptions.js';
 import {
   ClientCapabilitiesSchema,
   CreateMessageRequestSchema,
@@ -174,6 +174,22 @@ export async function createModernInboundLegacyBridge(
   };
 }
 
+// A disconnected bridge releases its setup slot without cancelling recovery for its peers.
+async function waitForCatalogRetry(retry: Promise<void>, signal?: AbortSignal): Promise<void> {
+  if (!signal) return retry;
+  signal.throwIfAborted();
+  let abort!: () => void;
+  const cancelled = new Promise<never>((_, reject) => {
+    abort = () => reject(signal.reason);
+    signal.addEventListener('abort', abort, { once: true });
+  });
+  try {
+    await Promise.race([retry, cancelled]);
+  } finally {
+    signal.removeEventListener('abort', abort);
+  }
+}
+
 async function prepareCatalogFilter(
   serverManager: ServerManager,
   config: InboundConnectionConfig,
@@ -185,6 +201,7 @@ async function prepareCatalogFilter(
     config,
   );
   const accepted: Record<string, unknown> = {};
+  const retried = new Set<ReturnType<typeof catalogFeed>>();
   for (const [field, kind] of [
     ['toolsListChanged', 'tools'],
     ['promptsListChanged', 'prompts'],
@@ -196,6 +213,21 @@ async function prepareCatalogFilter(
     let supported = true;
     for (const connection of providers) {
       signal?.throwIfAborted();
+      const feed = catalogFeed(connection);
+      const generation = feed.generation;
+      // Only a new listener can retry an exhausted feed, once across all requested lists.
+      if (!retried.has(feed)) {
+        const retry = retryExhaustedCatalog(connection, kind);
+        if (retry) {
+          retried.add(feed);
+          await waitForCatalogRetry(retry, signal);
+          signal?.throwIfAborted();
+        }
+      }
+      if (feed.retryAt !== undefined || catalogFeed(connection) !== feed || feed.generation !== generation) {
+        supported = false;
+        break;
+      }
       const capability = connection.capabilities?.[kind];
       if (
         !capability ||
@@ -208,13 +240,6 @@ async function prepareCatalogFilter(
       }
       const adapter = connection.adapter;
       const requested = { [field]: true };
-      // A new explicit listener must not open another stream during shared backoff.
-      const feed = catalogFeed(connection);
-      if (feed.retryAt !== undefined) {
-        supported = false;
-        break;
-      }
-      const generation = feed.generation;
       const honored = await ensureModernSubscriptionCoverage(adapter, requested);
       if (catalogFeed(connection) !== feed || feed.generation !== generation) {
         supported = false;

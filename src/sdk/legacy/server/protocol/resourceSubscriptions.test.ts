@@ -10,6 +10,8 @@ import { AgentConfigManager } from '@src/core/server/agentConfig.js';
 import type { InboundConnection, OutboundConnection } from '@src/core/types/index.js';
 import { ServerStatus } from '@src/core/types/index.js';
 import logger from '@src/logger/logger.js';
+import { Server } from '@src/sdk/legacy/server/index.js';
+import { createModernInboundLegacyBridge } from '@src/sdk/legacy/transport/http/modernInboundLegacyBridge.js';
 import { buildPublicResourceUri } from '@src/utils/core/resourceUris.js';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -42,6 +44,7 @@ vi.mock('@src/core/capabilities/runtimeCapabilityCatalog.js', () => ({
   acquireRuntimeCapabilityCatalog: mocks.acquire,
 }));
 vi.mock('@src/core/protocol/requestHandlerUtils.js', () => ({
+  filterConnectionsForSession: (connections: unknown) => connections,
   getRequestSession: () => 'session',
   resolveCapabilityVisibility: () => ({ serverCandidates: new Map([['backend', 'backend']]) }),
 }));
@@ -55,7 +58,7 @@ vi.mock('@src/sdk/legacy/client/runtime/legacyOutboundConnection.js', () => ({
   requestLegacyOutbound: mocks.request,
   setOutboundNotificationHandler: mocks.notification,
 }));
-vi.mock('@src/logger/logger.js', () => ({ default: { warn: vi.fn() } }));
+vi.mock('@src/logger/logger.js', () => ({ default: { warn: vi.fn() }, debugIf: vi.fn() }));
 
 const inbounds: InboundConnection[] = [];
 function fixture() {
@@ -812,6 +815,29 @@ describe('owned legacy resource subscriptions', () => {
     });
   });
 
+  it('keeps queued tools delivery when a resource change overtakes only the resource refresh', async () => {
+    const client = fixture();
+    watchCatalog(client);
+    const gate = deferred();
+    mocks.acquire.mockReturnValueOnce(gate.promise.then(() => ({ hasFailedSources: () => false })));
+    catchUpRestoredCatalog(upstream, ['resources']);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(mocks.acquire).toHaveBeenCalledOnce();
+    const tools = { method: 'notifications/tools/list_changed' } as const;
+    enqueueOwnedCatalogNotification(connections, client, upstream, tools);
+    enqueueOwnedCatalogNotification(connections, client, upstream, { method: 'notifications/resources/list_changed' });
+    gate.resolve();
+    await vi.advanceTimersByTimeAsync(999);
+    expect(client.adapter.notify).toHaveBeenCalledExactlyOnceWith(expect.objectContaining(tools));
+    await vi.advanceTimersByTimeAsync(1);
+    expect(mocks.acquire).toHaveBeenCalledTimes(2);
+    expect(client.adapter.notify).toHaveBeenCalledTimes(2);
+    expect(client.adapter.notify).toHaveBeenLastCalledWith({
+      method: 'notifications/resources/list_changed',
+      params: { server: 'backend' },
+    });
+  });
+
   it('drops an obsolete grant wait on loss without terminating the client', async () => {
     const client = fixture();
     watchCatalog(client);
@@ -1000,6 +1026,73 @@ describe('owned legacy resource subscriptions', () => {
     await vi.advanceTimersByTimeAsync(60_000);
     expect(mocks.coverage).toHaveBeenCalledTimes(4);
     expect(client.adapter.close).not.toHaveBeenCalled();
+  });
+
+  async function requestCatalog(subscriptionSignal?: AbortSignal) {
+    const server = new Server({ name: 'bridge', version: '1' });
+    const manager = {
+      getClients: () => connections,
+      connectTransport: server.connect.bind(server),
+      disconnectTransport: () => server.close(),
+    };
+    const bridge = await createModernInboundLegacyBridge(
+      manager as never,
+      {},
+      {
+        subscriptionListKinds: ['tools', 'resources'],
+        subscriptionNotification: vi.fn(),
+        subscriptionSignal,
+      },
+    );
+    try {
+      return await bridge.prepareSubscriptions({});
+    } finally {
+      await bridge.close();
+    }
+  }
+
+  it('lets a fresh explicit request recover exhausted coverage without draining ordinary clients', async () => {
+    const client = fixture();
+    watchCatalog(client);
+    mocks.coverage.mockRejectedValue(new Error('offline'));
+    loseCatalog();
+    expect(await requestCatalog()).toEqual({});
+    expect(mocks.coverage).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(mocks.coverage).toHaveBeenCalledTimes(4);
+    expect(await requestCatalog()).toEqual({});
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(mocks.coverage).toHaveBeenCalledTimes(5);
+    mocks.coverage.mockResolvedValue({ toolsListChanged: true });
+    const accepted = await Promise.all([requestCatalog(), requestCatalog()]);
+    expect(accepted).toEqual([{ toolsListChanged: true }, { toolsListChanged: true }]);
+    expect(mocks.acquire).toHaveBeenCalledOnce();
+    expect(client.adapter.notify).toHaveBeenCalledExactlyOnceWith({
+      method: 'notifications/tools/list_changed',
+      params: { server: 'backend' },
+    });
+    expect(client.adapter.close).not.toHaveBeenCalled();
+  });
+
+  it('releases a cancelled bridge setup while its peer still waits for recovery', async () => {
+    const client = fixture();
+    watchCatalog(client);
+    mocks.coverage.mockRejectedValue(new Error('offline'));
+    loseCatalog();
+    await vi.advanceTimersByTimeAsync(60_000);
+    const gate = deferred();
+    mocks.coverage.mockImplementation(() => gate.promise.then(() => ({ toolsListChanged: true })));
+    const controller = new AbortController();
+    const cancelled = requestCatalog(controller.signal).catch((error: unknown) => error);
+    const peer = requestCatalog();
+    controller.abort();
+    await vi.advanceTimersByTimeAsync(0);
+    const beforeRefresh = await Promise.race([cancelled, Promise.resolve('still waiting')]);
+    expect(mocks.coverage).toHaveBeenCalledTimes(5);
+    gate.resolve();
+    expect(await peer).toEqual({ toolsListChanged: true });
+    expect(beforeRefresh).toBe(controller.signal.reason);
+    expect(client.adapter.notify).toHaveBeenCalledOnce();
   });
 
   it('cancels a pending retry only when the last owner leaves', async () => {

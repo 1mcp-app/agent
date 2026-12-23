@@ -80,7 +80,7 @@ describe('modern catalog coverage for legacy connections', () => {
   it('avoids another upstream listen when a new session arrives during recovery', async () => {
     const { connection, connections, coverage } = fixture();
     const { catalogFeed } = await import('./resourceSubscriptions.js');
-    vi.mocked(catalogFeed).mockReturnValueOnce({ ...catalogFeed(connection), retryAt: Infinity });
+    vi.mocked(catalogFeed).mockReturnValueOnce({ ...catalogFeed(connection), retryAt: 'exhausted' });
     await setupClientToServerNotifications(connections, createMockInboundConnection());
     expect(coverage).not.toHaveBeenCalled();
   });
