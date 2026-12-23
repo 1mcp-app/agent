@@ -310,7 +310,30 @@ jobs:
           retention-days: 30
           if-no-files-found: error
 
+      - name: Require complete evidence before retiring release inputs
+        if: ${{ !cancelled() && needs.release.result == 'success' && needs.finalize.result == 'success' }}
+        env:
+          RELEASE_SHA: ${{ needs.candidate.outputs.release_sha }}
+        run: |
+          node <<'NODE'
+          const summary = require('./release-summary.json');
+          require('./scripts/release-checks.cjs').validateReleaseChecks(summary.gates, process.env.RELEASE_SHA);
+          const records = require('./scripts/release-artifacts.cjs').loadArtifacts('summary-evidence', {
+            sha: process.env.RELEASE_SHA, version: summary.version, npmTag: summary.channel,
+          });
+          if (summary.publicationPhase !== 'promote' || summary.publicationStatus !== 'success') {
+            throw new Error('Missing successful promotion evidence, retaining Actions artifacts');
+          }
+          if (summary.artifacts.length !== records.length) {
+            throw new Error('Incomplete release evidence, retaining Actions artifacts');
+          }
+          NODE
+
   attach-summary:
+    outputs:
+      asset: ${{ steps.evidence.outputs.asset }}
+      digest: ${{ steps.evidence.outputs.digest }}
+      tag: ${{ steps.evidence.outputs.tag }}
     if: ${{ always() && needs.summary.result == 'success' && needs.summary.outputs.github_verified == 'true' }}
     needs: [candidate, summary]
     runs-on: ubuntu-latest
@@ -330,3 +353,60 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: node scripts/attach-release-summary.cjs
+
+      - name: Record the exact attached summary for cleanup retries
+        id: evidence
+        run: |
+          node <<'NODE'
+          const fs = require('node:fs');
+          const { runId, attempt, version } = require('./release-summary.json');
+          const asset = `release-summary-${runId}-${attempt}.json`;
+          const digest = require('node:crypto').createHash('sha256').update(fs.readFileSync(asset)).digest('hex');
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, `asset=${asset}\ndigest=${digest}\ntag=v${version}\n`);
+          NODE
+
+  cleanup:
+    needs: [release, finalize, attach-summary]
+    if: ${{ !cancelled() && needs.release.result == 'success' && needs.finalize.result == 'success' && needs.attach-summary.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - name: Remove temporary artifacts from this completed release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ASSET: ${{ needs.attach-summary.outputs.asset }}
+          DIGEST: ${{ needs.attach-summary.outputs.digest }}
+          TAG: ${{ needs.attach-summary.outputs.tag }}
+        shell: bash
+        run: |
+          node <<'NODE'
+          const { execFileSync } = require('node:child_process');
+          const { GITHUB_REPOSITORY, GITHUB_RUN_ID, GITHUB_SHA } = process.env;
+          const { ASSET, DIGEST, TAG } = process.env;
+          const evidence = execFileSync('gh', [
+            'release', 'download', TAG, '--repo', GITHUB_REPOSITORY, '--pattern', ASSET, '--output', '-',
+          ]);
+          if (require('node:crypto').createHash('sha256').update(evidence).digest('hex') !== DIGEST) {
+            throw new Error('Attached release summary changed, retaining Actions artifacts');
+          }
+          const api = `repos/${GITHUB_REPOSITORY}/actions`;
+          const temporary = new Set([
+            'npm-candidate', 'release-gates', 'release-summary',
+            'versioned-publication-state', 'alias-publication-state',
+            'docker-basic-amd64', 'docker-basic-arm64', 'docker-extended-amd64', 'docker-extended-arm64',
+            'cli-artifact-windows-acceptance', 'product-usage-windows-acceptance',
+            `windows-installer-powershell-${GITHUB_SHA}`, `windows-installer-pwsh-${GITHUB_SHA}`,
+            ...[1, 2, 3, 4].map(shard => `e2e-timings-shard-${shard}-${GITHUB_SHA}`),
+          ]);
+          const pages = JSON.parse(execFileSync('gh', [
+            'api', '--paginate', '--slurp', `${api}/runs/${GITHUB_RUN_ID}/artifacts?per_page=100`,
+          ], { encoding: 'utf8' }));
+          for (const { artifacts } of pages) {
+            for (const { id, name, expired } of artifacts) {
+              if (expired !== false || !temporary.has(name)) continue;
+              execFileSync('gh', ['api', '--method', 'DELETE', `${api}/artifacts/${id}`], { stdio: 'inherit' });
+            }
+          }
+          NODE

@@ -40,6 +40,7 @@ function summarize({
     artifacts: records.filter((record) => record.kind),
     publications: publication?.publications || {},
     aliases: publication?.aliases || {},
+    publicationPhase: publication?.phase || null,
     publicationStatus: publication?.status || 'not-attempted-or-evidence-unavailable',
     error: publication?.error || null,
     outcome:

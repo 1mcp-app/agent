@@ -1,9 +1,11 @@
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { runInNewContext } from 'node:vm';
 
+import { createRequire } from 'node:module';
 import { describe, expect, it } from 'vitest';
 import { parse } from 'yaml';
 
@@ -29,6 +31,145 @@ function jobRuns(
   );
 }
 describe('release-pipeline workflow', () => {
+  it('retains the Actions summary before rejecting missing gate evidence', () => {
+    const releaseChecks = createRequire(import.meta.url)('../../scripts/release-checks.cjs');
+    const steps = workflow.jobs.summary.steps;
+    const validation = steps.at(-1);
+    expect(steps.at(-2).with.name).toBe('release-summary');
+    expect(validation.env.RELEASE_SHA).toBe('${{ needs.candidate.outputs.release_sha }}');
+    const script = validation.run.match(/^node <<'NODE'\n([\s\S]+)\nNODE\s*$/)[1];
+    const sha = 'a'.repeat(40);
+    const checks = Object.fromEntries(
+      releaseChecks.REQUIRED_CHECKS.map((name: string) => [name, { result: 'success' }]),
+    );
+    const gates = { sha, ci: 'success', schemaVersion: 1, checks };
+    const validate = (gateRecord: unknown, overrides = {}) =>
+      runInNewContext(script, {
+        process: { env: { RELEASE_SHA: sha } },
+        require: (name: string) => {
+          if (name === './release-summary.json')
+            return {
+              gates: gateRecord,
+              publicationPhase: 'promote',
+              publicationStatus: 'success',
+              artifacts: [{}],
+              ...overrides,
+            };
+          if (name === './scripts/release-artifacts.cjs') return { loadArtifacts: () => [{}] };
+          if (name === './scripts/release-checks.cjs') return releaseChecks;
+          throw new Error('unexpected module');
+        },
+      });
+    expect(() => validate(gates)).not.toThrow();
+    expect(() => validate(gates, { publicationPhase: 'versions' })).toThrow('promotion evidence');
+    expect(() => validate(gates, { publicationStatus: 'partial-or-failed' })).toThrow('promotion evidence');
+    expect(() => validate(gates, { artifacts: [] })).toThrow('Incomplete release evidence');
+    expect(() => validate(null)).toThrow('Release check identity');
+    expect(() => validate({ sha: 'b'.repeat(40), ci: 'success' })).toThrow('Release check identity');
+  });
+
+  it('cleans only temporary artifacts after publication, finalization and evidence attachment', () => {
+    const cleanup = workflow.jobs.cleanup;
+    expect(cleanup.needs).toEqual(['release', 'finalize', 'attach-summary']);
+    expect(cleanup.permissions).toEqual({ actions: 'write', contents: 'read' });
+    const needs = Object.fromEntries(cleanup.needs.map((name: string) => [name, { result: 'success' }]));
+    expect(jobRuns(cleanup.if, needs)).toBe(true);
+    expect(jobRuns(cleanup.if, needs, true)).toBe(false);
+    for (const name of cleanup.needs) {
+      for (const result of ['failure', 'cancelled', 'skipped']) {
+        expect(jobRuns(cleanup.if, { ...needs, [name]: { result } })).toBe(false);
+      }
+    }
+
+    const docker = parse(fs.readFileSync('.github/workflows/build-docker-images.yml', 'utf8'));
+    const build = docker.jobs.docker.steps.find((step: { uses?: string }) =>
+      step.uses?.startsWith('docker/build-push-action@'),
+    );
+    expect(build.env.DOCKER_BUILD_RECORD_UPLOAD).toBe('false');
+    const temporary = [
+      'cli-artifact-windows-acceptance',
+      'product-usage-windows-acceptance',
+      'windows-installer-powershell-abc',
+      'windows-installer-pwsh-abc',
+      ...[1, 2, 3, 4].map((shard) => `e2e-timings-shard-${shard}-abc`),
+      'npm-candidate',
+      'release-gates',
+      'release-summary',
+      'versioned-publication-state',
+      'alias-publication-state',
+      'docker-basic-amd64',
+      'docker-basic-arm64',
+      'docker-extended-amd64',
+      'docker-extended-arm64',
+    ];
+    const artifacts = [
+      ...temporary,
+      '1mcp-linux-x64',
+      '1mcp-win32-x64.exe',
+      'docker-unknown',
+      'e2e-timings-shard-1-other',
+    ];
+    const rows = artifacts.map((name, i) => ({ id: i + 1, name, expired: false }));
+    const pages = [
+      { artifacts: rows.slice(0, 5) },
+      { artifacts: [...rows.slice(5), { id: 999, name: 'release-summary', expired: true }] },
+    ];
+    const calls: string[][] = [];
+    const script = cleanup.steps[0].run.match(/^node <<'NODE'\n([\s\S]+)\nNODE\s*$/)?.[1];
+    expect(script).toBeDefined();
+    const digest = createHash('sha256').update('attached summary').digest('hex');
+    function runCleanup(failAt = 0, expectedDigest = digest) {
+      calls.length = 0;
+      runInNewContext(script, {
+        process: {
+          env: {
+            GITHUB_REPOSITORY: 'example/agent',
+            GITHUB_RUN_ID: '123',
+            GITHUB_SHA: 'abc',
+            TAG: 'v1.2.3',
+            ASSET: 'release-summary-123-1.json',
+            DIGEST: expectedDigest,
+          },
+        },
+        require: (module: string) => {
+          if (module === 'node:crypto') return { createHash };
+          expect(module).toBe('node:child_process');
+          return {
+            execFileSync(command: string, args: string[]) {
+              calls.push([command, ...args]);
+              if (calls.length === failAt) throw new Error('gh failed');
+              if (args[0] === 'release') return 'attached summary';
+              return JSON.stringify(pages);
+            },
+          };
+        },
+      });
+    }
+    for (const failAt of [1, 2, 4]) {
+      expect(() => runCleanup(failAt)).toThrow('gh failed');
+      expect(calls).toHaveLength(failAt);
+    }
+    expect(() => runCleanup(0, 'different')).toThrow('summary changed');
+    expect(calls).toHaveLength(1);
+    runCleanup();
+    expect(calls).toEqual([
+      [
+        'gh',
+        'release',
+        'download',
+        'v1.2.3',
+        '--repo',
+        'example/agent',
+        '--pattern',
+        'release-summary-123-1.json',
+        '--output',
+        '-',
+      ],
+      ['gh', 'api', '--paginate', '--slurp', 'repos/example/agent/actions/runs/123/artifacts?per_page=100'],
+      ...temporary.map((_, i) => ['gh', 'api', '--method', 'DELETE', `repos/example/agent/actions/artifacts/${i + 1}`]),
+    ]);
+  });
+
   it('checks the final version SHA with the existing full quality and native-security workflows', () => {
     expect(workflow.jobs['update-version'].needs).toBe('validate');
     expect(workflow.jobs.ci.needs).toBe('candidate');
