@@ -35,6 +35,7 @@ import {
 } from '@src/sdk/legacy/client/runtime/legacyOutboundConnection.js';
 import {
   applyModernCatalogCoverage,
+  declinedCatalogChanges,
   ensureModernSubscriptionCoverage,
   type ModernSubscriptionFilter,
   type ModernSubscriptionHandle,
@@ -247,59 +248,52 @@ async function refreshRecoveredCatalog(sources: CatalogSource[], signal: AbortSi
   }
 }
 
-// A declined source may already have been detached by the monitor. Rebind
-// under each ordinary owner's visibility before the catch-up refresh.
-function applyRecoveredCoverage(
-  sources: CatalogSource[],
-  requested: ModernSubscriptionFilter,
-  accepted: ModernSubscriptionFilter,
-): void {
-  const recipients = new Map<LegacyOutboundConnection, Set<Owner>>();
-  for (const { connection, owner } of sources) {
-    const clients = recipients.get(connection) ?? new Set<Owner>();
-    clients.add(owner);
-    recipients.set(connection, clients);
-  }
-  for (const [connection, clients] of recipients) {
-    const restored = applyModernCatalogCoverage(connection, connection.adapter, requested, accepted);
-    reportCatalogCoverageLoss(connection.adapter);
-    if (!restored.length) continue;
-    for (const owner of clients) {
-      if (owner.closed || owner.inbound.subscriptionListKinds !== undefined) continue;
-      const rebind = () => {
-        for (const kind of restored) {
-          if (!owner.catalogKinds.has(kind)) continue;
-          registerOwnedCatalogConnection(owner.connections, owner.inbound, connection, kind);
-        }
-      };
-      if (owner.binding) withProjectBinding(owner.binding.bindingId, owner.binding.context, rebind);
-      else rebind();
-    }
-  }
+// A new setup can restore coverage for older clients without a retry from the monitor.
+export function catchUpRestoredCatalog(connection: LegacyOutboundConnection, restored: CatalogSource['kind'][]): void {
+  const feed = catalogFeed(connection);
+  if (feed.opening || feed.retryAt !== undefined) return;
+  const previous = Array.from(feed.sources).filter(
+    (entry) =>
+      entry.connection === connection &&
+      entry.owner.inbound.subscriptionListKinds === undefined &&
+      entry.owner.inbound.status === ServerStatus.Connected &&
+      restored.includes(entry.kind) &&
+      attached(entry),
+  );
+  if (!previous.length) return;
+  reportCatalogCoverageLoss(connection.adapter);
+  void recoverCatalog(previous[0], feed, previous);
 }
 
-/** Called by the existing authorized owner monitor, never by the delivery queue. */
-async function recoverCatalog(source: CatalogSource, feed: CatalogFeed): Promise<void> {
+async function recoverCatalog(source: CatalogSource, feed: CatalogFeed, restored?: CatalogSource[]): Promise<void> {
   const adapter = unwrapBackendSleepAdapter(source.adapter);
   const stopped = () => adapter.state === 'stopped' || adapter.state === 'stopping';
   if (stopped()) return;
   const opening = new AbortController();
   feed.opening = opening;
-  feed.attempts++;
-  const filter = { toolsListChanged: true, promptsListChanged: true, resourcesListChanged: true };
   try {
-    const accepted = await ensureModernSubscriptionCoverage(adapter, filter, opening.signal);
-    if (feed.opening !== opening) return;
-    const current = Array.from(feed.sources).filter(attached);
-    if (stopped() || !current.length) {
-      opening.abort();
-      return;
+    let accepted: ModernSubscriptionFilter | undefined;
+    const isAccepted = (entry: CatalogSource) => !accepted || accepted[`${entry.kind}ListChanged` as const] === true;
+    let acknowledged = restored;
+    if (acknowledged) {
+      // Gate racing notifications during refresh without reopening the stream.
+      feed.retryAt = Date.now();
+    } else {
+      feed.attempts++;
+      const filter = { toolsListChanged: true, promptsListChanged: true, resourcesListChanged: true };
+      accepted = await ensureModernSubscriptionCoverage(adapter, filter, opening.signal);
+      if (feed.opening !== opening) return;
+      const current = Array.from(feed.sources).filter(attached);
+      if (stopped() || !current.length) {
+        opening.abort();
+        return;
+      }
+      for (const connection of new Set(current.map((entry) => entry.connection))) {
+        applyModernCatalogCoverage(connection, connection.adapter, filter, accepted);
+        reportCatalogCoverageLoss(connection.adapter);
+      }
+      acknowledged = current.filter(isAccepted);
     }
-    // Discard snapshots built during the gap before notifying any recipient.
-    applyRecoveredCoverage(current, filter, accepted);
-    const acknowledged = Array.from(feed.sources).filter(
-      (entry) => attached(entry) && accepted[`${entry.kind}ListChanged` as const] === true,
-    );
     const generation = feed.generation;
     await refreshRecoveredCatalog(acknowledged, opening.signal);
     if (feed.opening !== opening) return;
@@ -310,9 +304,9 @@ async function recoverCatalog(source: CatalogSource, feed: CatalogFeed): Promise
     if (generation !== feed.generation) throw new Error('Catalog changed during refresh');
     feed.retryAt = undefined;
     feed.restoredAt = Date.now();
-    for (const entry of feed.sources) {
+    for (const entry of restored ?? feed.sources) {
       if (entry.owner.inbound.status !== ServerStatus.Connected) continue;
-      if (!attached(entry) || accepted[`${entry.kind}ListChanged` as const] !== true) continue;
+      if (!attached(entry) || !isAccepted(entry)) continue;
       enqueueCatalogSource(entry, {
         method: `notifications/${entry.kind}/list_changed`,
         params: { server: entry.connection.name },
@@ -591,11 +585,22 @@ function isCatalogSourceCurrent(owner: Owner, source: CatalogSource): boolean {
   return visibility.serverCandidates.has(source.connectionKey);
 }
 
+// Keep declined lists in the same bounded owner map. They can drive recovery
+// after a loss, but isCatalogSourceCurrent still requires actual coverage.
+function hasCatalogInterest(source: CatalogSource): boolean {
+  const { owner, connection, kind } = source;
+  if (!source.feed || !declinedCatalogChanges(connection, kind)) return isCatalogSourceCurrent(owner, source);
+  if (owner.inbound.subscriptionListKinds !== undefined || !attached(source)) return false;
+  // Yield to the local preparation binding when it can still supply tool changes.
+  if (kind === 'tools' && preparationCatalogIdentity(connection, owner.bindingId)) return false;
+  return ownerVisibility(owner, kind).serverCandidates.has(source.connectionKey);
+}
+
 /** Ordinary clients follow the current catalog; an explicit modern filter pins its sources. */
 async function refreshOrdinaryCatalog(owner: Owner): Promise<void> {
   let changed = false;
   for (const [key, source] of owner.catalogs) {
-    if (isCatalogSourceCurrent(owner, source)) continue;
+    if (hasCatalogInterest(source)) continue;
     owner.catalogs.delete(key);
     detachCatalog(source);
     changed = true;
@@ -605,6 +610,7 @@ async function refreshOrdinaryCatalog(owner: Owner): Promise<void> {
     for (const kind of owner.catalogKinds) {
       if (
         !supportsListChanged(connection, kind) &&
+        !declinedCatalogChanges(connection, kind) &&
         !(kind === 'tools' && preparationCatalogIdentity(connection, owner.bindingId))
       )
         continue;
@@ -665,7 +671,7 @@ function monitorOwner(owner: Owner): void {
       for (const source of owner.catalogs.values()) {
         const feed = source.feed;
         if (!feed || feed.retryAt === undefined || feed.opening || Date.now() < feed.retryAt) continue;
-        if (isCatalogSourceCurrent(owner, source)) void recoverCatalog(source, feed);
+        if (hasCatalogInterest(source)) void recoverCatalog(source, feed);
       }
       const watches = Array.from(owner.watches.values()).filter((watch) => watch.active && watch.connection);
       if (!watches.length) return;
@@ -760,12 +766,14 @@ export function registerOwnedCatalogConnection(
   const nativeChanges = supportsListChanged(connection, kind);
   const preparationIdentity =
     kind === 'tools' && !nativeChanges ? preparationCatalogIdentity(connection, getRequestSession(inbound)) : undefined;
-  if (!nativeChanges && !preparationIdentity) return;
+  const declined = selected === undefined && declinedCatalogChanges(connection, kind);
+  if (!nativeChanges && !preparationIdentity && !declined) return;
   const key = Array.from(connections).find(([, candidate]) => candidate === connection)?.[0];
   if (key === undefined) return;
   const visibility = resolveCapabilityVisibility(connections, inbound, getRequestSession(inbound), kind);
   if (!visibility.serverCandidates.has(key)) return;
-  const feed = nativeChanges && connection.adapter.protocol?.era === 'modern' ? catalogFeed(connection) : undefined;
+  const feed =
+    !preparationIdentity && connection.adapter.protocol?.era === 'modern' ? catalogFeed(connection) : undefined;
   if (selected !== undefined && feed?.retryAt !== undefined) throw new Error('Catalog subscription coverage changed');
   const owner = getOwner(connections, inbound);
   owner.catalogKinds.add(kind);
@@ -872,6 +880,7 @@ export function enqueueOwnedCatalogNotification(
 
 function enqueueCatalogSource(source: CatalogSource, notification: Update): void {
   const { owner, feed } = source;
+  if (feed && !supportsListChanged(source.connection, source.kind)) return;
   if (feed?.retryAt !== undefined) {
     // A list change racing the refresh can make its in-flight response obsolete.
     if (feed.opening) feed.generation++;

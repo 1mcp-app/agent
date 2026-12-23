@@ -29,6 +29,7 @@ import {
 import {
   bindOwnedCatalogRefresh,
   catalogFeed,
+  catchUpRestoredCatalog,
   enqueueOwnedCatalogNotification,
   registerOwnedCatalogConnection,
   scheduleCatalogRetry,
@@ -66,7 +67,8 @@ async function setupCatalogCoverage(
           if (inbound.subscriptionListKinds) throw new Error('Catalog subscription coverage changed');
           if (!feed.sources.size) interrupted = feed;
         } else if (accepted) {
-          applyModernCatalogCoverage(connection, adapter, filter, accepted);
+          const restored = applyModernCatalogCoverage(connection, adapter, filter, accepted);
+          if (restored.length) catchUpRestoredCatalog(connection, restored);
         }
       }
     }
