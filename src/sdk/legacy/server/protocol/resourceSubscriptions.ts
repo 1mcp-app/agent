@@ -119,6 +119,7 @@ interface UpstreamWatch {
 }
 interface CatalogFeed {
   sources: Set<CatalogSource>;
+  restoring?: Set<CatalogSource['kind']>;
   generation: number;
   attempts: number;
   retryAt?: number;
@@ -194,6 +195,7 @@ function detachCatalog(source: CatalogSource): void {
   feed.opening?.abort();
   feed.opening = undefined;
   feed.retryAt = undefined;
+  feed.restoring = undefined;
   feed.attempts = 0;
 }
 
@@ -210,6 +212,7 @@ export function scheduleCatalogRetry(feed: CatalogFeed): void {
 
 function loseCatalog(connection: LegacyOutboundConnection): void {
   const feed = catalogFeed(connection);
+  feed.restoring = undefined;
   feed.generation++;
   // A stream closing immediately after acknowledgement must not reset the budget.
   if (feed.restoredAt !== undefined && Date.now() - feed.restoredAt >= 30_000) feed.attempts = 0;
@@ -224,37 +227,63 @@ function loseCatalog(connection: LegacyOutboundConnection): void {
   }
 }
 
+function canRefresh(source: CatalogSource): boolean {
+  const { owner, feed } = source;
+  return (
+    !!feed?.sources.has(source) &&
+    owner.inbound.status === ServerStatus.Connected &&
+    isCatalogSourceCurrent(owner, source)
+  );
+}
+
+// One grant check per owner. A slow grant must not hold up an authorized peer.
+async function selectRefreshSource(sources: CatalogSource[], signal: AbortSignal): Promise<CatalogSource> {
+  const selected = new AbortController();
+  const waiting = AbortSignal.any([signal, selected.signal]);
+  const grants = new Map<Owner, Promise<void>>();
+  try {
+    return await Promise.any(
+      sources.map(async (source) => {
+        const { owner } = source;
+        if (!attached(source) || owner.inbound.status !== ServerStatus.Connected) throw new Error('Catalog owner left');
+        const authorize = owner.authorize;
+        if (owner.requiresAuthorization && !authorize) throw new Error('Catalog grant not bound');
+        if (authorize) {
+          let grant = grants.get(owner);
+          if (!grant) {
+            grant = deliverBounded(
+              owner,
+              async () => {
+                if (!(await authorize())) throw new Error('Subscription authorization lost');
+              },
+              waiting,
+            ).catch((error) => {
+              if (!waiting.aborted) terminate(owner);
+              throw error;
+            });
+            grants.set(owner, grant);
+          }
+          await grant;
+        }
+        if (!canRefresh(source)) throw new Error('Catalog subscription coverage changed');
+        return source;
+      }),
+    );
+  } finally {
+    selected.abort();
+  }
+}
+
 /** Capture changes missed during the gap once, without polling the other backends. */
 async function refreshRecoveredCatalog(sources: CatalogSource[], signal: AbortSignal): Promise<void> {
-  // The client opening the stream need not own the grant used for the refresh.
-  let source: CatalogSource | undefined;
-  for (const entry of sources) {
-    if (signal.aborted) return;
-    const { owner } = entry;
-    if (!attached(entry) || owner.inbound.status !== ServerStatus.Connected) continue;
-    const authorize = owner.authorize;
-    if (owner.requiresAuthorization && !authorize) continue;
-    if (authorize) {
-      try {
-        await deliverBounded(owner, async () => {
-          if (!(await authorize())) throw new Error('Subscription authorization lost');
-        });
-      } catch {
-        terminate(owner);
-        continue;
-      }
-    }
-    if (signal.aborted) return;
-    if (!entry.feed?.sources.has(entry) || owner.inbound.status !== ServerStatus.Connected) continue;
-    if (!isCatalogSourceCurrent(owner, entry)) continue;
-    source = entry;
-    break;
-  }
-  if (!source) return;
+  if (!sources.length) return;
+  const source = await selectRefreshSource(sources, signal);
+  signal.throwIfAborted();
+  if (!canRefresh(source)) throw new Error('Catalog subscription coverage changed');
   const { owner, connectionKey, kind } = source;
   const visibility = ownerVisibility(owner, kind);
   const server = visibility.serverCandidates.get(connectionKey);
-  if (server === undefined) return;
+  if (server === undefined) throw new Error('Catalog subscription coverage changed');
   const refresh = () =>
     acquireRuntimeCapabilityCatalog(
       owner.connections,
@@ -284,6 +313,7 @@ export function catchUpRestoredCatalog(connection: LegacyOutboundConnection, res
       attached(entry),
   );
   if (!previous.length) return;
+  feed.restoring = new Set(restored);
   reportCatalogCoverageLoss(connection.adapter);
   void recoverCatalog(previous[0], feed, previous);
 }
@@ -298,8 +328,14 @@ async function recoverCatalog(source: CatalogSource, feed: CatalogFeed, restored
     let accepted: ModernSubscriptionFilter | undefined;
     const isAccepted = (entry: CatalogSource) => !accepted || accepted[`${entry.kind}ListChanged` as const] === true;
     let acknowledged = restored;
-    if (acknowledged) {
-      // Gate racing notifications during refresh without reopening the stream.
+    if (feed.restoring) {
+      // This stream is already live. Retry just the missing refresh, without
+      // interrupting delivery for other lists or reopening the subscription.
+      if (!acknowledged) {
+        feed.attempts++;
+        const kinds = feed.restoring;
+        acknowledged = Array.from(feed.sources).filter((entry) => kinds.has(entry.kind) && attached(entry));
+      }
       feed.retryAt = Date.now();
     } else {
       feed.attempts++;
@@ -325,9 +361,12 @@ async function recoverCatalog(source: CatalogSource, feed: CatalogFeed, restored
       return;
     }
     if (generation !== feed.generation) throw new Error('Catalog changed during refresh');
+    const recipients = feed.restoring ? acknowledged : feed.sources;
     feed.retryAt = undefined;
+    feed.restoring = undefined;
     feed.restoredAt = Date.now();
-    for (const entry of restored ?? feed.sources) {
+    if (!acknowledged.length) return;
+    for (const entry of recipients) {
       if (entry.owner.inbound.status !== ServerStatus.Connected) continue;
       if (!attached(entry) || !isAccepted(entry)) continue;
       enqueueCatalogSource(entry, {
@@ -338,7 +377,7 @@ async function recoverCatalog(source: CatalogSource, feed: CatalogFeed, restored
   } catch {
     if (feed.opening !== opening) return;
     opening.abort();
-    reportCatalogCoverageLoss(source.adapter);
+    if (!feed.restoring) reportCatalogCoverageLoss(source.adapter);
     scheduleCatalogRetry(feed);
   } finally {
     if (feed.opening === opening) feed.opening = undefined;
@@ -716,13 +755,15 @@ function monitorOwner(owner: Owner): void {
   owner.monitor.unref();
 }
 
-async function deliverBounded(owner: Owner, delivery: () => Promise<void>): Promise<void> {
+async function deliverBounded(owner: Owner, delivery: () => Promise<void>, signal?: AbortSignal): Promise<void> {
   if (owner.closed) return;
+  const lifetime = signal ? AbortSignal.any([owner.abort.signal, signal]) : owner.abort.signal;
+  lifetime.throwIfAborted();
   let timer: ReturnType<typeof setTimeout> | undefined;
   let abort: () => void = () => {};
   const stopped = new Promise<never>((_resolve, reject) => {
     abort = () => reject(new Error('Subscription delivery stopped'));
-    owner.abort.signal.addEventListener('abort', abort, { once: true });
+    lifetime.addEventListener('abort', abort, { once: true });
     timer = setTimeout(() => reject(new Error('Subscription delivery deadline exceeded')), 30_000);
     timer.unref();
   });
@@ -730,7 +771,7 @@ async function deliverBounded(owner: Owner, delivery: () => Promise<void>): Prom
     await Promise.race([delivery(), stopped]);
   } finally {
     clearTimeout(timer);
-    owner.abort.signal.removeEventListener('abort', abort);
+    lifetime.removeEventListener('abort', abort);
   }
 }
 
@@ -797,7 +838,8 @@ export function registerOwnedCatalogConnection(
   if (!visibility.serverCandidates.has(key)) return;
   const feed =
     !preparationIdentity && connection.adapter.protocol?.era === 'modern' ? catalogFeed(connection) : undefined;
-  if (selected !== undefined && feed?.retryAt !== undefined) throw new Error('Catalog subscription coverage changed');
+  if (selected !== undefined && feed?.retryAt !== undefined && (!feed.restoring || feed.restoring.has(kind)))
+    throw new Error('Catalog subscription coverage changed');
   const owner = getOwner(connections, inbound);
   owner.catalogKinds.add(kind);
   const coverageKey = `${key}\0${kind}`;
@@ -904,7 +946,7 @@ export function enqueueOwnedCatalogNotification(
 function enqueueCatalogSource(source: CatalogSource, notification: Update): void {
   const { owner, feed } = source;
   if (feed && !supportsListChanged(source.connection, source.kind)) return;
-  if (feed?.retryAt !== undefined) {
+  if (feed?.retryAt !== undefined && (!feed.restoring || feed.restoring.has(source.kind))) {
     // A list change racing the refresh can make its in-flight response obsolete.
     if (feed.opening) feed.generation++;
     return;

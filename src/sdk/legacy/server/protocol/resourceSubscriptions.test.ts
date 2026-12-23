@@ -737,7 +737,7 @@ describe('owned legacy resource subscriptions', () => {
     expect(client.adapter.close).toHaveBeenCalledTimes(grant === 'revoked' ? 1 : 0);
   });
 
-  it('refreshes through a current peer if the first owner leaves during authorization', async () => {
+  it('lets an authorized peer refresh while an earlier owner is still waiting for its grant', async () => {
     const first = fixture();
     const peer = fixture();
     watchCatalog(first);
@@ -748,15 +748,88 @@ describe('owned legacy resource subscriptions', () => {
     });
     const other = new Map(connections);
     registerOwnedCatalogConnection(other, peer, upstream, 'tools');
+    bindOwnedNotificationAuthorization(other, peer, async () => true);
     catchUpRestoredCatalog(upstream, ['tools']);
-    expect(mocks.acquire).not.toHaveBeenCalled();
-    await cleanupOwnedResources(first);
-    grant.resolve();
     await vi.advanceTimersByTimeAsync(0);
     expect(mocks.acquire).toHaveBeenCalledOnce();
     expect(mocks.acquire.mock.calls[0][0]).toBe(other);
     expect(first.adapter.notify).not.toHaveBeenCalled();
     expect(peer.adapter.notify).toHaveBeenCalledOnce();
+    grant.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(first.adapter.notify).toHaveBeenCalledOnce();
+    expect(mocks.acquire).toHaveBeenCalledOnce();
+  });
+
+  it('refreshes before notifying a peer that joined while the previous owner was authorizing', async () => {
+    const first = fixture();
+    const peer = fixture();
+    watchCatalog(first);
+    const pending = deferred();
+    const authorize = vi
+      .fn()
+      .mockResolvedValueOnce(true)
+      .mockReturnValue(pending.promise.then(() => true));
+    bindOwnedNotificationAuthorization(connections, first, authorize);
+    mocks.coverage.mockResolvedValue({ toolsListChanged: true });
+    loseCatalog();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(authorize).toHaveBeenCalledTimes(2);
+    expect(mocks.acquire).not.toHaveBeenCalled();
+    const gate = deferred();
+    mocks.acquire.mockReturnValueOnce(gate.promise.then(() => ({ hasFailedSources: () => false })));
+    const other = new Map(connections);
+    registerOwnedCatalogConnection(other, peer, upstream, 'tools');
+    await cleanupOwnedResources(first);
+    pending.resolve();
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(peer.adapter.notify).not.toHaveBeenCalled();
+    expect(mocks.acquire).toHaveBeenCalledOnce();
+    expect(mocks.acquire.mock.calls[0][0]).toBe(other);
+    gate.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(first.adapter.notify).not.toHaveBeenCalled();
+    expect(peer.adapter.notify).toHaveBeenCalledOnce();
+  });
+
+  it('keeps live tool changes flowing while a restored resource list retries its refresh', async () => {
+    const client = fixture();
+    watchCatalog(client);
+    mocks.acquire.mockResolvedValueOnce({ hasFailedSources: (kind: string) => kind === 'resources' });
+    catchUpRestoredCatalog(upstream, ['resources']);
+    await vi.advanceTimersByTimeAsync(0);
+    const update = { method: 'notifications/tools/list_changed' } as const;
+    enqueueOwnedCatalogNotification(connections, client, upstream, update);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(client.adapter.notify).toHaveBeenCalledOnce();
+    expect(client.adapter.notify).toHaveBeenCalledWith(expect.objectContaining(update));
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(mocks.coverage).not.toHaveBeenCalled();
+    expect(client.adapter.notify).toHaveBeenCalledTimes(2);
+    expect(client.adapter.notify).toHaveBeenLastCalledWith({
+      method: 'notifications/resources/list_changed',
+      params: { server: 'backend' },
+    });
+  });
+
+  it('drops an obsolete grant wait on loss without terminating the client', async () => {
+    const client = fixture();
+    watchCatalog(client);
+    const grant = deferred();
+    bindOwnedNotificationAuthorization(connections, client, async () => {
+      await grant.promise;
+      return true;
+    });
+    const before = vi.getTimerCount();
+    catchUpRestoredCatalog(upstream, ['tools']);
+    expect(vi.getTimerCount()).toBeGreaterThan(before);
+    loseCatalog();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(vi.getTimerCount()).toBe(before);
+    expect(client.adapter.close).not.toHaveBeenCalled();
+    grant.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(mocks.acquire).not.toHaveBeenCalled();
   });
 
   it('retains a resource-only ordinary owner through a tools-only acknowledgement', async () => {
