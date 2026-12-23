@@ -9,6 +9,7 @@ import {
 } from '@src/sdk/legacy/client/runtime/legacyOutboundConnection.js';
 import {
   applyModernCatalogCoverage,
+  declinedCatalogChanges,
   ensureModernSubscriptionCoverage,
   type ModernSubscriptionFilter,
 } from '@src/sdk/legacy/client/runtime/modernSubscriptions.js';
@@ -27,8 +28,11 @@ import {
 } from './requestInteractionScope.js';
 import {
   bindOwnedCatalogRefresh,
+  catalogFeed,
+  catchUpRestoredCatalog,
   enqueueOwnedCatalogNotification,
   registerOwnedCatalogConnection,
+  scheduleCatalogRetry,
   setupOwnedResourceNotifications,
 } from './resourceSubscriptions.js';
 
@@ -40,21 +44,41 @@ async function setupCatalogCoverage(
 ): Promise<void> {
   if (connection.status !== ClientStatus.Connected) return;
   const kinds = ['tools', 'resources', 'prompts'] as const;
+  let interrupted: ReturnType<typeof catalogFeed> | undefined;
   if (connection.adapter.protocol?.era === 'modern') {
     const filter: ModernSubscriptionFilter = {};
     for (const kind of kinds) {
       if (inbound.subscriptionListKinds && !inbound.subscriptionListKinds.includes(kind)) continue;
       const capability = connection.capabilities?.[kind];
       if (!capability || typeof capability !== 'object' || Array.isArray(capability)) continue;
-      if (capability.listChanged === true) filter[`${kind}ListChanged`] = true;
+      const retryDeclined = inbound.subscriptionListKinds === undefined && declinedCatalogChanges(connection, kind);
+      if (capability.listChanged === true || retryDeclined) filter[`${kind}ListChanged`] = true;
     }
     if (Object.keys(filter).length) {
       const adapter = connection.adapter;
-      const accepted = await ensureModernSubscriptionCoverage(adapter, filter);
-      applyModernCatalogCoverage(connection, adapter, filter, accepted);
+      const feed = catalogFeed(connection);
+      if (feed.retryAt === undefined) {
+        const generation = feed.generation;
+        const accepted = await ensureModernSubscriptionCoverage(adapter, filter).catch((error: unknown) => {
+          if (inbound.subscriptionListKinds !== undefined) throw error;
+          if (connection.adapter !== adapter || connection.status !== ClientStatus.Connected) throw error;
+          if (adapter.state === 'stopping' || adapter.state === 'stopped') throw error;
+          if (feed.generation === generation) interrupted = feed;
+        });
+        if (feed !== catalogFeed(connection)) throw new Error('Catalog subscription coverage changed');
+        if (feed.generation !== generation) {
+          if (inbound.subscriptionListKinds) throw new Error('Catalog subscription coverage changed');
+          if (!feed.sources.size) interrupted = feed;
+        } else if (accepted) {
+          const restored = applyModernCatalogCoverage(connection, adapter, filter, accepted);
+          if (restored.length) catchUpRestoredCatalog(connection, restored);
+        }
+      }
     }
   }
   for (const kind of kinds) registerOwnedCatalogConnection(connections, inbound, connection, kind);
+  // A rejected listen or an early close can precede the first owner. Keep any shared backoff.
+  if (interrupted?.sources.size && interrupted.retryAt === undefined) scheduleCatalogRetry(interrupted);
 }
 
 /**

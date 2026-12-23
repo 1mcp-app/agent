@@ -27,10 +27,13 @@ vi.mock('./requestInteractionScope.js', () => ({
 }));
 vi.mock('./resourceSubscriptions.js', () => ({
   bindOwnedCatalogRefresh: vi.fn(),
+  catalogFeed: vi.fn(() => feed),
   enqueueOwnedCatalogNotification: vi.fn(),
   registerOwnedCatalogConnection: vi.fn(),
   setupOwnedResourceNotifications: vi.fn(),
 }));
+
+const feed = { generation: 0 };
 
 describe('modern catalog coverage for legacy connections', () => {
   it('leaves the SDK progress demultiplexer installed while registering logging and cancellation', async () => {
@@ -73,6 +76,14 @@ describe('modern catalog coverage for legacy connections', () => {
     );
     return { connection, coverage, connections: new Map([['modern-peer', connection]]) };
   }
+
+  it('avoids another upstream listen when a new session arrives during recovery', async () => {
+    const { connection, connections, coverage } = fixture();
+    const { catalogFeed } = await import('./resourceSubscriptions.js');
+    vi.mocked(catalogFeed).mockReturnValueOnce({ ...catalogFeed(connection), retryAt: 'exhausted' });
+    await setupClientToServerNotifications(connections, createMockInboundConnection());
+    expect(coverage).not.toHaveBeenCalled();
+  });
 
   it('downgrades declined catalog kinds while retaining accepted coverage and resource operations', async () => {
     const { connection, connections } = fixture();

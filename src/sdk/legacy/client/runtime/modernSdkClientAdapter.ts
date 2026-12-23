@@ -116,7 +116,7 @@ export class ModernSdkClientAdapter implements LegacySdkAdapter {
   private readonly interactionHandlers = new Map<string, (request: never) => unknown>();
   private closePromise?: Promise<void>;
   private catalogSubscription?: Promise<ModernSubscriptionHandle>;
-  private catalogCoverageLost = false;
+  private catalogGeneration = 0;
   private readonly resourceSubscriptions = new Map<string, Promise<ModernSubscriptionHandle>>();
   private readonly subscriptionHandlers = new Map<string, (notification: ModernSubscriptionNotification) => unknown>();
   private readonly toolHeaders = new Map<
@@ -164,8 +164,12 @@ export class ModernSdkClientAdapter implements LegacySdkAdapter {
           })
         : new LegacyOutboundEraAdapter(direct, { era: 'legacy', revision });
     if (this.protocol.era === 'modern' && typeof transport.send === 'function') {
-      registerModernSubscriptions(this, client, transport, async (filter) => {
-        const accepted = (await this.ensureCatalogSubscription()).honoredFilter;
+      registerModernSubscriptions(this, client, transport, async (filter, signal) => {
+        const pending = this.ensureCatalogSubscription(signal);
+        const { honoredFilter: accepted } = await pending;
+        if (pending !== this.catalogSubscription && Object.keys(accepted).length)
+          throw new OneMcpProtocolError(-32603, 'Catalog subscription coverage changed');
+        if (signal) this.clearToolHeaders();
         return {
           ...(filter.toolsListChanged && accepted.toolsListChanged ? { toolsListChanged: true } : {}),
           ...(filter.promptsListChanged && accepted.promptsListChanged ? { promptsListChanged: true } : {}),
@@ -548,7 +552,7 @@ export class ModernSdkClientAdapter implements LegacySdkAdapter {
     }
   }
 
-  private ensureCatalogSubscription(): Promise<ModernSubscriptionHandle> {
+  private ensureCatalogSubscription(signal?: AbortSignal): Promise<ModernSubscriptionHandle> {
     if (this.lifecycleState !== 'running')
       return Promise.reject(new OneMcpProtocolError(-32603, 'Modern SDK adapter is closed'));
     if (this.catalogSubscription) return this.catalogSubscription;
@@ -559,20 +563,39 @@ export class ModernSdkClientAdapter implements LegacySdkAdapter {
       ...(caps?.resources?.listChanged ? { resourcesListChanged: true } : {}),
     };
     if (Object.keys(filter).length === 0) return Promise.resolve({ honoredFilter: {}, close: async () => {} });
-    this.catalogCoverageLost = false;
-    this.catalogSubscription = openModernSubscription(
+    const generation = ++this.catalogGeneration;
+    const pending = openModernSubscription(
       this,
       filter,
-      (note) => this.deliverSubscription(note),
-      () => {
-        this.catalogSubscription = undefined;
-        this.deliverSubscription({ method: 'notifications/1mcp/subscription_lost', params: { catalog: true } });
+      (note) => {
+        if (this.catalogGeneration === generation) this.deliverSubscription(note);
       },
+      () => {
+        if (this.catalogGeneration === generation) this.loseCatalogSubscription();
+      },
+      signal,
     );
-    void this.catalogSubscription.catch(() => {
+    const retired = () => {
+      if (this.catalogSubscription !== pending) return;
+      this.clearToolHeaders();
+      this.catalogGeneration++;
       this.catalogSubscription = undefined;
-    });
-    return this.catalogSubscription;
+    };
+    if (generation === this.catalogGeneration) this.catalogSubscription = pending;
+    signal?.addEventListener('abort', retired, { once: true });
+    void pending.catch(retired);
+    return pending;
+  }
+
+  private loseCatalogSubscription(): void {
+    this.catalogGeneration++;
+    this.catalogSubscription = undefined;
+    for (let index = this.events.length - 1; index >= 0; index--) {
+      const event = this.events[index];
+      if (event.type === 'notification' && LIST_CHANGED_METHODS.some((method) => method === event.notification.method))
+        this.events.splice(index, 1);
+    }
+    this.deliverSubscription({ method: 'notifications/1mcp/subscription_lost', params: { catalog: true } });
   }
 
   private deliverSubscription(note: ModernSubscriptionNotification): void {
@@ -589,7 +612,6 @@ export class ModernSdkClientAdapter implements LegacySdkAdapter {
       return;
     }
     if (LIST_CHANGED_METHODS.some((method) => method === note.method)) {
-      if (this.catalogCoverageLost) return;
       const queued = this.events.filter(
         (event) =>
           event.type === 'notification' && LIST_CHANGED_METHODS.some((method) => method === event.notification.method),
@@ -600,18 +622,8 @@ export class ModernSdkClientAdapter implements LegacySdkAdapter {
         (queued.length >= 64 || queuedBytes + Buffer.byteLength(JSON.stringify(note)) > 1024 * 1024)
       ) {
         const subscription = this.catalogSubscription;
-        this.catalogSubscription = undefined;
-        this.catalogCoverageLost = true;
-        for (let index = this.events.length - 1; index >= 0; index--) {
-          const event = this.events[index];
-          if (
-            event.type === 'notification' &&
-            LIST_CHANGED_METHODS.some((method) => method === event.notification.method)
-          )
-            this.events.splice(index, 1);
-        }
+        this.loseCatalogSubscription();
         void subscription?.then((handle) => handle.close()).catch(() => {});
-        this.deliverSubscription({ method: 'notifications/1mcp/subscription_lost', params: { catalog: true } });
         return;
       }
     }

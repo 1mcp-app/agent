@@ -27,6 +27,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { withLegacyInteractionLease } from './legacyInteractionLease.js';
 import type { AuthProviderTransport } from './legacyTransport.js';
 import { ModernSdkClientAdapter, setModernSdkTransport } from './modernSdkClientAdapter.js';
+import { ensureModernSubscriptionCoverage } from './modernSubscriptions.js';
 
 describe('ModernSdkClientAdapter', () => {
   it.each(['modern', 'legacy'] as const)(
@@ -988,6 +989,67 @@ describe('ModernSdkClientAdapter custom HTTP headers', () => {
     await callback({ method: 'notifications/tools/list_changed' });
     await call(adapter);
     expect(request.mock.calls.at(-1)?.at(-1)).toMatchObject({ headers: {} });
+  });
+
+  it('keeps the honored filter until loss and reads the replacement handle on reopen', async () => {
+    const { adapter, client, transport } = mockedHttpAdapter();
+    vi.spyOn(client, 'getServerCapabilities').mockReturnValue({ tools: { listChanged: true } });
+    let finish!: (cause: 'remote') => void;
+    let count = 0;
+    const listen = vi.spyOn(client, 'listen').mockImplementation(async (filter) => {
+      const id = ++count;
+      await transport.send({
+        jsonrpc: '2.0',
+        id,
+        method: 'subscriptions/listen',
+        params: { notifications: filter },
+      } as never);
+      const closed = new Promise<'remote'>((resolve) => (finish = resolve));
+      return { honoredFilter: id === 1 ? {} : filter, closed, close: async () => {} };
+    });
+    const coverage = () => ensureModernSubscriptionCoverage(adapter, { toolsListChanged: true });
+    await adapter.start();
+    await expect(coverage()).resolves.toEqual({});
+    expect(listen).toHaveBeenCalledOnce();
+    finish('remote');
+    await expect(adapter.nextEvent()).resolves.toMatchObject({
+      notification: { method: 'notifications/1mcp/subscription_lost', params: { catalog: true } },
+    });
+    await expect(coverage()).resolves.toEqual({ toolsListChanged: true });
+    await expect(coverage()).resolves.toEqual({ toolsListChanged: true });
+    expect(listen).toHaveBeenCalledTimes(2);
+  });
+
+  it('retires tool headers and pending pages when a catalog recovery is aborted', async () => {
+    const { adapter, client, transport, request } = mockedHttpAdapter();
+    vi.spyOn(client, 'getServerCapabilities').mockReturnValue({ tools: { listChanged: true } });
+    vi.spyOn(client, 'listen').mockImplementation(async (filter) => {
+      await transport.send({
+        jsonrpc: '2.0',
+        id: 'catalog',
+        method: 'subscriptions/listen',
+        params: { notifications: filter },
+      } as never);
+      return { honoredFilter: filter, closed: new Promise<'remote'>(() => {}), close: async () => {} };
+    });
+    const controller = new AbortController();
+    await ensureModernSubscriptionCoverage(adapter, { toolsListChanged: true }, controller.signal);
+    request.mockResolvedValueOnce({ tools: [tool], nextCursor: 'next' } as never);
+    await list(adapter);
+    await call(adapter);
+    expect(request.mock.calls.at(-1)?.at(-1)).toHaveProperty('headers', { 'Mcp-Param-Region': 'west' });
+
+    let finish!: (value: never) => void;
+    request.mockImplementationOnce(() => new Promise((resolve) => (finish = resolve)) as never);
+    const pending = list(adapter, 'next');
+    await vi.waitFor(() => expect(finish).toBeTypeOf('function'));
+    controller.abort();
+    await call(adapter);
+    expect(request.mock.calls.at(-1)?.at(-1)).toHaveProperty('headers', {});
+    finish({ tools: [tool] } as never);
+    await pending;
+    await call(adapter);
+    expect(request.mock.calls.at(-1)?.at(-1)).toHaveProperty('headers', {});
   });
 
   it('invalidates declarations when the owned catalog subscription is lost', async () => {

@@ -25,6 +25,7 @@ import {
 } from '@src/domains/backend-preparation/integrationDefinitions.js';
 import { getProjectBinding, withProjectBinding } from '@src/domains/project-selection/projectBindingScope.js';
 import logger from '@src/logger/logger.js';
+import { reportCatalogCoverageLoss } from '@src/sdk/contracts/catalogCoverageInvalidation.js';
 import { toJsonValue } from '@src/sdk/contracts/index.js';
 import {
   type LegacyOutboundConnection,
@@ -33,6 +34,10 @@ import {
   setOutboundNotificationHandler,
 } from '@src/sdk/legacy/client/runtime/legacyOutboundConnection.js';
 import {
+  applyModernCatalogCoverage,
+  declinedCatalogChanges,
+  ensureModernSubscriptionCoverage,
+  type ModernSubscriptionFilter,
   type ModernSubscriptionHandle,
   openModernSubscription,
 } from '@src/sdk/legacy/client/runtime/modernSubscriptions.js';
@@ -73,6 +78,8 @@ interface Watch {
   authorize?: () => Promise<boolean>;
 }
 interface CatalogSource {
+  owner: Owner;
+  feed?: CatalogFeed;
   connection: LegacyOutboundConnection;
   adapter: LegacyOutboundConnection['adapter'];
   connectionKey: string;
@@ -110,7 +117,19 @@ interface UpstreamWatch {
   subscribed: boolean;
   cleanupFailed: boolean;
 }
-const catalogOwners = new WeakMap<LegacyOutboundConnection, Set<Owner>>();
+interface CatalogFeed {
+  sources: Set<CatalogSource>;
+  restoring?: Set<CatalogSource['kind']>;
+  generation: number;
+  refreshRevision: number;
+  attempts: number;
+  retryAt?: number | 'exhausted';
+  explicitRetry?: Promise<void>;
+  opening?: AbortController;
+  restoredAt?: number;
+}
+const CATALOG_RETRY_DELAYS = [1000, 2000, 4000, 8000];
+const catalogFeeds = new WeakMap<object, CatalogFeed>();
 const owners = new WeakMap<InboundConnection, Map<string, Owner>>();
 const upstreamWatches = new WeakMap<LegacyOutboundConnection, Map<string, UpstreamWatch>>();
 // Unconfirmed teardown retains process capacity even after its local owner is gone.
@@ -159,6 +178,240 @@ async function resolve(owner: Owner, uri: string, snapshot?: RuntimeCapabilitySn
   return resolveResourceRoute(snapshot, uri);
 }
 
+/** One recovery budget per physical backend, shared across request sessions. */
+export function catalogFeed(connection: LegacyOutboundConnection): CatalogFeed {
+  const adapter = unwrapBackendSleepAdapter(connection.adapter);
+  let feed = catalogFeeds.get(adapter);
+  if (!feed) {
+    feed = { sources: new Set(), generation: 0, refreshRevision: 0, attempts: 0 };
+    catalogFeeds.set(adapter, feed);
+  }
+  return feed;
+}
+
+function detachCatalog(source: CatalogSource): void {
+  const feed = source.feed;
+  if (!feed) return;
+  feed.sources.delete(source);
+  if (feed.sources.size) return;
+  feed.opening?.abort();
+  feed.opening = undefined;
+  feed.explicitRetry = undefined;
+  feed.retryAt = undefined;
+  feed.restoring = undefined;
+  feed.attempts = 0;
+}
+
+function attached(source: CatalogSource): boolean {
+  if (source.owner.closed || source.connection.status !== ClientStatus.Connected) return false;
+  if (source.owner.connections.get(source.connectionKey) !== source.connection) return false;
+  if (source.connection.adapter !== source.adapter) return false;
+  return !source.feed || catalogFeed(source.connection) === source.feed;
+}
+
+export function isCatalogKindRecovering(feed: CatalogFeed, kind: CatalogSource['kind']): boolean {
+  return feed.retryAt !== undefined && (!feed.restoring || feed.restoring.has(kind));
+}
+
+export function scheduleCatalogRetry(feed: CatalogFeed): void {
+  const delay = CATALOG_RETRY_DELAYS[feed.attempts];
+  feed.retryAt = delay === undefined ? 'exhausted' : Date.now() + delay;
+}
+
+/** Share one client-initiated attempt without refilling the automatic retry budget. */
+export function retryExhaustedCatalog(
+  connection: LegacyOutboundConnection,
+  kind: CatalogSource['kind'],
+): Promise<void> | undefined {
+  const feed = catalogFeed(connection);
+  if (!isCatalogKindRecovering(feed, kind)) return;
+  if (feed.explicitRetry) return feed.explicitRetry;
+  if (feed.retryAt !== 'exhausted' || feed.opening) return;
+  if (!supportsListChanged(connection, kind) && !declinedCatalogChanges(connection, kind)) return;
+  const source = Array.from(feed.sources).find(hasCatalogInterest);
+  if (!source) return;
+  const retry = recoverCatalog(source, feed).finally(() => {
+    if (feed.explicitRetry === retry) feed.explicitRetry = undefined;
+  });
+  feed.explicitRetry = retry;
+  return retry;
+}
+
+function loseCatalog(connection: LegacyOutboundConnection): void {
+  const feed = catalogFeed(connection);
+  feed.restoring = undefined;
+  feed.generation++;
+  // A stream closing immediately after acknowledgement must not reset the budget.
+  if (feed.restoredAt !== undefined && Date.now() - feed.restoredAt >= 30_000) feed.attempts = 0;
+  feed.restoredAt = undefined;
+  scheduleCatalogRetry(feed);
+  feed.opening?.abort();
+  feed.opening = undefined;
+  feed.explicitRetry = undefined;
+  if (!feed.sources.size) feed.retryAt = undefined;
+  for (const source of Array.from(feed.sources)) {
+    if (!attached(source)) continue;
+    if (source.owner.inbound.subscriptionListKinds !== undefined) terminate(source.owner);
+  }
+}
+
+function canRefresh(source: CatalogSource): boolean {
+  const { owner, feed } = source;
+  return (
+    !!feed?.sources.has(source) &&
+    owner.inbound.status === ServerStatus.Connected &&
+    isCatalogSourceCurrent(owner, source)
+  );
+}
+
+// One grant check per owner. A slow grant must not hold up an authorized peer.
+async function selectRefreshSource(sources: CatalogSource[], signal: AbortSignal): Promise<CatalogSource> {
+  const selected = new AbortController();
+  const waiting = AbortSignal.any([signal, selected.signal]);
+  const grants = new Map<Owner, Promise<void>>();
+  try {
+    return await Promise.any(
+      sources.map(async (source) => {
+        const { owner } = source;
+        if (!attached(source) || owner.inbound.status !== ServerStatus.Connected) throw new Error('Catalog owner left');
+        const authorize = owner.authorize;
+        if (owner.requiresAuthorization && !authorize) throw new Error('Catalog grant not bound');
+        if (authorize) {
+          let grant = grants.get(owner);
+          if (!grant) {
+            grant = deliverBounded(
+              owner,
+              async () => {
+                if (!(await authorize())) throw new Error('Subscription authorization lost');
+              },
+              waiting,
+            ).catch((error) => {
+              if (!waiting.aborted) terminate(owner);
+              throw error;
+            });
+            grants.set(owner, grant);
+          }
+          await grant;
+        }
+        if (!canRefresh(source)) throw new Error('Catalog subscription coverage changed');
+        return source;
+      }),
+    );
+  } finally {
+    selected.abort();
+  }
+}
+
+/** Capture changes missed during the gap once, without polling the other backends. */
+async function refreshRecoveredCatalog(sources: CatalogSource[], signal: AbortSignal): Promise<void> {
+  if (!sources.length) return;
+  const source = await selectRefreshSource(sources, signal);
+  signal.throwIfAborted();
+  if (!canRefresh(source)) throw new Error('Catalog subscription coverage changed');
+  const { owner, connectionKey, kind } = source;
+  const visibility = ownerVisibility(owner, kind);
+  const server = visibility.serverCandidates.get(connectionKey);
+  if (server === undefined) throw new Error('Catalog subscription coverage changed');
+  const refresh = () =>
+    acquireRuntimeCapabilityCatalog(
+      owner.connections,
+      { ...visibility, serverCandidates: new Map([[connectionKey, server]]) },
+      { signal },
+    );
+  const snapshot = owner.binding
+    ? await withProjectBinding(owner.binding.bindingId, owner.binding.context, refresh)
+    : await refresh();
+  for (const entry of sources) {
+    if (snapshot.hasFailedSources(entry.kind)) throw new Error('Incomplete catalog refresh');
+    if (entry.kind === 'resources' && snapshot.hasFailedSources('resourceTemplates'))
+      throw new Error('Incomplete resource template refresh');
+  }
+}
+
+// A new setup can restore coverage for older clients without a retry from the monitor.
+export function catchUpRestoredCatalog(connection: LegacyOutboundConnection, restored: CatalogSource['kind'][]): void {
+  const feed = catalogFeed(connection);
+  if (feed.opening || feed.retryAt !== undefined) return;
+  const previous = Array.from(feed.sources).filter(
+    (entry) =>
+      entry.connection === connection &&
+      entry.owner.inbound.subscriptionListKinds === undefined &&
+      entry.owner.inbound.status === ServerStatus.Connected &&
+      restored.includes(entry.kind) &&
+      attached(entry),
+  );
+  if (!previous.length) return;
+  feed.restoring = new Set(restored);
+  reportCatalogCoverageLoss(connection.adapter);
+  void recoverCatalog(previous[0], feed, previous);
+}
+
+async function recoverCatalog(source: CatalogSource, feed: CatalogFeed, restored?: CatalogSource[]): Promise<void> {
+  const adapter = unwrapBackendSleepAdapter(source.adapter);
+  const stopped = () => adapter.state === 'stopped' || adapter.state === 'stopping';
+  if (stopped()) return;
+  const opening = new AbortController();
+  feed.opening = opening;
+  try {
+    let accepted: ModernSubscriptionFilter | undefined;
+    const isAccepted = (entry: CatalogSource) => !accepted || accepted[`${entry.kind}ListChanged` as const] === true;
+    let acknowledged = restored;
+    if (feed.restoring) {
+      // This stream is already live. Retry just the missing refresh, without
+      // interrupting delivery for other lists or reopening the subscription.
+      if (!acknowledged) {
+        feed.attempts++;
+        const kinds = feed.restoring;
+        acknowledged = Array.from(feed.sources).filter((entry) => kinds.has(entry.kind) && attached(entry));
+      }
+      feed.retryAt = Date.now();
+    } else {
+      feed.attempts++;
+      const filter = { toolsListChanged: true, promptsListChanged: true, resourcesListChanged: true };
+      accepted = await ensureModernSubscriptionCoverage(adapter, filter, opening.signal);
+      if (feed.opening !== opening) return;
+      const current = Array.from(feed.sources).filter(attached);
+      if (stopped() || !current.length) {
+        opening.abort();
+        return;
+      }
+      for (const connection of new Set(current.map((entry) => entry.connection))) {
+        applyModernCatalogCoverage(connection, connection.adapter, filter, accepted);
+        reportCatalogCoverageLoss(connection.adapter);
+      }
+      acknowledged = current.filter(isAccepted);
+    }
+    const revision = feed.refreshRevision;
+    await refreshRecoveredCatalog(acknowledged, opening.signal);
+    if (feed.opening !== opening) return;
+    if (stopped() || !Array.from(feed.sources).some(attached)) {
+      opening.abort();
+      return;
+    }
+    if (revision !== feed.refreshRevision) throw new Error('Catalog changed during refresh');
+    const recipients = feed.restoring ? acknowledged : feed.sources;
+    feed.retryAt = undefined;
+    feed.restoring = undefined;
+    feed.restoredAt = Date.now();
+    if (!acknowledged.length) return;
+    for (const entry of recipients) {
+      if (entry.owner.inbound.status !== ServerStatus.Connected) continue;
+      if (!attached(entry) || !isAccepted(entry)) continue;
+      enqueueCatalogSource(entry, {
+        method: `notifications/${entry.kind}/list_changed`,
+        params: { server: entry.connection.name },
+      });
+    }
+  } catch {
+    if (feed.opening !== opening) return;
+    opening.abort();
+    if (!feed.restoring) reportCatalogCoverageLoss(source.adapter);
+    scheduleCatalogRetry(feed);
+  } finally {
+    if (feed.opening === opening) feed.opening = undefined;
+  }
+}
+
 export function setupOwnedResourceNotifications(connection: LegacyOutboundConnection): void {
   const adapter = unwrapBackendSleepAdapter(connection.adapter);
   if (installed.get(connection) === adapter) return;
@@ -176,7 +429,8 @@ export function setupOwnedResourceNotifications(connection: LegacyOutboundConnec
       (notification) => {
         if (unwrapBackendSleepAdapter(connection.adapter) !== adapter) return;
         if (notification.params?.catalog === true) {
-          for (const owner of Array.from(catalogOwners.get(connection) ?? [])) terminate(owner);
+          if (adapter !== connection.adapter) reportCatalogCoverageLoss(connection.adapter);
+          loseCatalog(connection);
         }
         if (typeof notification.params?.uri === 'string') {
           loseOwnedResourceCoverage(connection, notification.params.uri);
@@ -271,7 +525,7 @@ async function cleanupOwner(owner: Owner): Promise<void> {
   owner.abort.abort();
   clearInterval(owner.monitor);
   owner.monitor = undefined;
-  for (const { connection } of owner.catalogs.values()) catalogOwners.get(connection)?.delete(owner);
+  for (const source of owner.catalogs.values()) detachCatalog(source);
   owner.catalogs.clear();
   const results = await Promise.allSettled(Array.from(owner.watches.values(), detach));
   const failedWatches = results.filter((result) => result.status === 'rejected').length;
@@ -412,10 +666,8 @@ async function assertCatalogCurrent(owner: Owner): Promise<void> {
 }
 
 function isCatalogSourceCurrent(owner: Owner, source: CatalogSource): boolean {
-  const current = owner.connections.get(source.connectionKey);
-  if (current !== source.connection) return false;
-  if (current.adapter !== source.adapter) return false;
-  if (current.status !== ClientStatus.Connected) return false;
+  if (!attached(source)) return false;
+  const current = source.connection;
   if (source.preparationIdentity) {
     if (preparationCatalogIdentity(current, owner.bindingId) !== source.preparationIdentity) return false;
   } else if (!supportsListChanged(current, source.kind)) return false;
@@ -423,14 +675,24 @@ function isCatalogSourceCurrent(owner: Owner, source: CatalogSource): boolean {
   return visibility.serverCandidates.has(source.connectionKey);
 }
 
+// Keep declined lists in the same bounded owner map. They can drive recovery
+// after a loss, but isCatalogSourceCurrent still requires actual coverage.
+function hasCatalogInterest(source: CatalogSource): boolean {
+  const { owner, connection, kind } = source;
+  if (!source.feed || !declinedCatalogChanges(connection, kind)) return isCatalogSourceCurrent(owner, source);
+  if (owner.inbound.subscriptionListKinds !== undefined || !attached(source)) return false;
+  // Yield to the local preparation binding when it can still supply tool changes.
+  if (kind === 'tools' && preparationCatalogIdentity(connection, owner.bindingId)) return false;
+  return ownerVisibility(owner, kind).serverCandidates.has(source.connectionKey);
+}
+
 /** Ordinary clients follow the current catalog; an explicit modern filter pins its sources. */
 async function refreshOrdinaryCatalog(owner: Owner): Promise<void> {
   let changed = false;
   for (const [key, source] of owner.catalogs) {
-    if (isCatalogSourceCurrent(owner, source)) continue;
+    if (hasCatalogInterest(source)) continue;
     owner.catalogs.delete(key);
-    if (!Array.from(owner.catalogs.values()).some((entry) => entry.connection === source.connection))
-      catalogOwners.get(source.connection)?.delete(owner);
+    detachCatalog(source);
     changed = true;
   }
   for (const [key, connection] of owner.connections) {
@@ -438,6 +700,7 @@ async function refreshOrdinaryCatalog(owner: Owner): Promise<void> {
     for (const kind of owner.catalogKinds) {
       if (
         !supportsListChanged(connection, kind) &&
+        !declinedCatalogChanges(connection, kind) &&
         !(kind === 'tools' && preparationCatalogIdentity(connection, owner.bindingId))
       )
         continue;
@@ -494,6 +757,12 @@ function monitorOwner(owner: Owner): void {
       if (owner.requiresAuthorization && !owner.authorize) return;
       if (owner.authorize && !(await owner.authorize())) throw new Error('Subscription authorization lost');
       await assertCatalogCurrent(owner);
+      if (owner.closed) return;
+      for (const source of owner.catalogs.values()) {
+        const feed = source.feed;
+        if (typeof feed?.retryAt !== 'number' || feed.opening || Date.now() < feed.retryAt) continue;
+        if (hasCatalogInterest(source)) void recoverCatalog(source, feed);
+      }
       const watches = Array.from(owner.watches.values()).filter((watch) => watch.active && watch.connection);
       if (!watches.length) return;
       const snapshot = await acquireOwnerCatalog(owner);
@@ -514,13 +783,15 @@ function monitorOwner(owner: Owner): void {
   owner.monitor.unref();
 }
 
-async function deliverBounded(owner: Owner, delivery: () => Promise<void>): Promise<void> {
+async function deliverBounded(owner: Owner, delivery: () => Promise<void>, signal?: AbortSignal): Promise<void> {
   if (owner.closed) return;
+  const lifetime = signal ? AbortSignal.any([owner.abort.signal, signal]) : owner.abort.signal;
+  lifetime.throwIfAborted();
   let timer: ReturnType<typeof setTimeout> | undefined;
   let abort: () => void = () => {};
   const stopped = new Promise<never>((_resolve, reject) => {
     abort = () => reject(new Error('Subscription delivery stopped'));
-    owner.abort.signal.addEventListener('abort', abort, { once: true });
+    lifetime.addEventListener('abort', abort, { once: true });
     timer = setTimeout(() => reject(new Error('Subscription delivery deadline exceeded')), 30_000);
     timer.unref();
   });
@@ -528,7 +799,7 @@ async function deliverBounded(owner: Owner, delivery: () => Promise<void>): Prom
     await Promise.race([delivery(), stopped]);
   } finally {
     clearTimeout(timer);
-    owner.abort.signal.removeEventListener('abort', abort);
+    lifetime.removeEventListener('abort', abort);
   }
 }
 
@@ -587,41 +858,45 @@ export function registerOwnedCatalogConnection(
   const nativeChanges = supportsListChanged(connection, kind);
   const preparationIdentity =
     kind === 'tools' && !nativeChanges ? preparationCatalogIdentity(connection, getRequestSession(inbound)) : undefined;
-  if (!nativeChanges && !preparationIdentity) return;
+  const declined = selected === undefined && declinedCatalogChanges(connection, kind);
+  if (!nativeChanges && !preparationIdentity && !declined) return;
   const key = Array.from(connections).find(([, candidate]) => candidate === connection)?.[0];
   if (key === undefined) return;
   const visibility = resolveCapabilityVisibility(connections, inbound, getRequestSession(inbound), kind);
   if (!visibility.serverCandidates.has(key)) return;
+  const feed =
+    !preparationIdentity && connection.adapter.protocol?.era === 'modern' ? catalogFeed(connection) : undefined;
+  if (selected !== undefined && feed && isCatalogKindRecovering(feed, kind))
+    throw new Error('Catalog subscription coverage changed');
   const owner = getOwner(connections, inbound);
   owner.catalogKinds.add(kind);
   const coverageKey = `${key}\0${kind}`;
   const existing = owner.catalogs.get(coverageKey);
   if (existing) {
-    if (existing.connection === connection && existing.adapter === connection.adapter) return;
+    if (existing.connection === connection && existing.adapter === connection.adapter && existing.feed === feed) return;
     if (selected !== undefined) {
       terminate(owner);
       return;
     }
     owner.catalogs.delete(coverageKey);
-    if (!Array.from(owner.catalogs.values()).some((source) => source.connection === existing.connection)) {
-      catalogOwners.get(existing.connection)?.delete(owner);
-    }
+    detachCatalog(existing);
   }
   if (owner.catalogs.size >= 128) {
     terminate(owner);
     throw new Error('Catalog subscription source limit exceeded');
   }
   retainProjectSubscription(owner);
-  owner.catalogs.set(coverageKey, {
+  const source: CatalogSource = {
+    owner,
+    feed,
     connection,
     adapter: connection.adapter,
     connectionKey: key,
     kind,
     ...(preparationIdentity ? { preparationIdentity } : {}),
-  });
-  let listeners = catalogOwners.get(connection);
-  if (!listeners) catalogOwners.set(connection, (listeners = new Set()));
-  listeners.add(owner);
+  };
+  owner.catalogs.set(coverageKey, source);
+  feed?.sources.add(source);
   registerCapabilityPaginationNotifications(
     connections,
     connection,
@@ -684,24 +959,31 @@ export function enqueueOwnedCatalogNotification(
   const kind = notification.method.split('/')[1];
   for (const owner of owners.get(inbound)?.values() ?? []) {
     if (owner.closed) continue;
-    if (!allowsOwnedNotification(owner.inbound, notification)) continue;
-    const covered = Array.from(owner.catalogs.values()).some(
+    const covered = Array.from(owner.catalogs.values()).find(
       (source) =>
         source.connection === connection &&
         source.adapter === connection.adapter &&
         source.kind === kind &&
         (!source.preparationIdentity || origin === 'runtime-preparation'),
     );
-    if (!covered) continue;
-    const adapter = connection.adapter;
-    enqueueOwnerNotification(owner, notification, () => {
-      if (connection.adapter !== adapter) return false;
-      if (connection.status !== ClientStatus.Connected) return false;
-      return Array.from(owner.catalogs.values()).some(
-        (source) => source.connection === connection && source.adapter === adapter && source.kind === kind,
-      );
-    });
+    if (covered) enqueueCatalogSource(covered, notification);
   }
+}
+
+function enqueueCatalogSource(source: CatalogSource, notification: Update): void {
+  const { owner, feed } = source;
+  if (feed && !supportsListChanged(source.connection, source.kind)) return;
+  if (feed && isCatalogKindRecovering(feed, source.kind)) {
+    // Invalidate the snapshot, not queued events for lists that stayed live.
+    if (feed.opening) feed.refreshRevision++;
+    return;
+  }
+  const generation = feed?.generation;
+  enqueueOwnerNotification(owner, notification, () => {
+    if (feed?.generation !== generation) return false;
+    if (owner.catalogs.get(`${source.connectionKey}\0${source.kind}`) !== source) return false;
+    return isCatalogSourceCurrent(owner, source);
+  });
 }
 
 /** Catalog invalidation remains synchronous upstream; recipient delivery never blocks its peers. */
