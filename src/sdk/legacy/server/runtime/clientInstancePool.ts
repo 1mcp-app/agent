@@ -1,5 +1,6 @@
 import { setTimeout } from 'node:timers/promises';
 
+import { projectPaths } from '@src/application/projectLifecycle.js';
 import { getRuntimeScopeEnvironment } from '@src/config/runtimeScopeEnv.js';
 import { createRuntimeTargetFingerprint } from '@src/config/runtimeTargetFingerprint.js';
 import { AgentConfigManager } from '@src/core/server/agentConfig.js';
@@ -84,7 +85,10 @@ export class ClientInstancePool {
     // Render template with context data
     const renderer = new HandlebarsTemplateRenderer();
     const renderedConfig = renderer.renderTemplate(templateConfig, context);
-    const renderedHash = templateRuntimeHash(renderedConfig);
+    // Constant commands can still depend on checkout state. Scope both routing and pooling.
+    const paths = templateConfig.projectTarget?.mode === 'independent' ? [] : projectPaths(context);
+    const runtimeHash = templateRuntimeHash(renderedConfig);
+    const renderedHash = paths.length ? templateRuntimeHash({ paths, runtimeHash }) : runtimeHash;
 
     // Debug logging to verify template rendering
     debugIf(() => ({
@@ -241,8 +245,8 @@ export class ClientInstancePool {
       return;
     }
 
-    instance.clientIds.delete(clientId);
-    instance.referenceCount = Math.max(0, instance.referenceCount - 1);
+    if (!instance.clientIds.delete(clientId)) return;
+    instance.referenceCount = instance.clientIds.size;
 
     debugIf(() => ({
       message: 'clientInstancePool.removed.client.from.client.instance.1bece201',

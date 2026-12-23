@@ -234,7 +234,11 @@ for await (const line of createInterface({ input: process.stdin })) {
       const create = vi
         .spyOn(pool, 'getOrCreateClientInstance')
         .mockImplementation(async (name, config, context, bindingId, options) => {
-          expect(options).toMatchObject({ perClient: true, shareable: false });
+          expect(options).toEqual({ shareable: true });
+          const renderedHash = path.basename(context.project.path!);
+          const instanceKey = `${name}:${renderedHash}`;
+          const existing = instances.get(instanceKey);
+          if (existing) return pool.addClientToInstance(existing, bindingId);
           const client = createMockClient({
             getInstructions: () => '',
             getServerCapabilities: () => ({ tools: {} }),
@@ -249,11 +253,11 @@ for await (const line of createInterface({ input: process.stdin })) {
           }) as Client;
           const instance: PooledClientInstance = {
             id: bindingId,
-            instanceKey: `${name}:same-rendered-config:${bindingId}`,
+            instanceKey,
             templateName: name,
             client,
             transport: createMockTransport(),
-            renderedHash: 'same-rendered-config',
+            renderedHash,
             runtimeFingerprint: 'fixture',
             processedConfig: config,
             referenceCount: 1,
@@ -337,6 +341,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       expect(create).toHaveBeenCalledTimes(3);
       await prepareRequestContext({ deps, context: contexts[0], transportSessionId: 'other-agent', filterConfig: {} });
       expect(create).toHaveBeenCalledTimes(4);
+      expect(instances.size).toBe(2);
       await manager.cleanupTemplateServers('shared-agent', outbound, transports);
       expect(bindingIds.map((bindingId) => resolver.resolve('checkout', bindingId))).toEqual([undefined, undefined]);
       expect(outbound.size).toBe(1);

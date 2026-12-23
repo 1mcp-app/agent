@@ -30,13 +30,12 @@ export async function cleanupTemplateServersForSession(
   context.ephemeralClients.delete(sessionId);
   context.persistentSessions.delete(sessionId);
 
-  const instancesToCleanup = context.clientTemplateTracker.removeClient(sessionId);
+  // The tracker only returns last-client removals. Drop every departing pool reference.
+  const memberships = context.clientTemplateTracker.getClientTemplates(sessionId);
+  context.clientTemplateTracker.removeClient(sessionId);
   logger.info('templateServerCleanup.removing.client.from.template.instances.5ecc2955', { sessionId: sessionId });
 
-  for (const instanceKey of instancesToCleanup) {
-    const [templateName, ...instanceParts] = instanceKey.split(':');
-    const instanceId = instanceParts.join(':');
-
+  for (const { templateName, instanceId } of memberships) {
     try {
       const sessionHashes = context.sessionToRenderedHash.get(sessionId);
       const renderedHash = sessionHashes?.get(templateName);
@@ -47,7 +46,8 @@ export async function cleanupTemplateServersForSession(
         outboundConns,
       );
 
-      const poolInstanceKey = getPoolInstanceKey(context.clientInstancePool, instanceKey);
+      const poolInstanceKey =
+        context.clientInstancePool.getInstanceKeyById(instanceId) ?? `${templateName}:${instanceId}`;
       const instance = context.clientInstancePool.getInstance(poolInstanceKey);
       context.clientInstancePool.removeClientFromInstance(poolInstanceKey, sessionId);
 
@@ -215,11 +215,4 @@ function logInstanceRetention(
   debugIf(() => ({
     message: 'templateServerCleanup.client.instance.still.has.clients.keeping.connection.open.31b49148',
   }));
-}
-
-function getPoolInstanceKey(clientInstancePool: ClientInstancePool, trackerInstanceKey: string): string {
-  const [, ...instanceParts] = trackerInstanceKey.split(':');
-  const instanceId = instanceParts.join(':');
-  const poolInstanceKey = clientInstancePool.getInstanceKeyById(instanceId);
-  return poolInstanceKey ?? trackerInstanceKey;
 }

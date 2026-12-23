@@ -125,6 +125,12 @@ This metadata must match the upstream schema; declaring it cannot give a single-
 
 For a single-project backend, coordinate separate calls with one label each. For a native combined call, select the intended labels together. The backend must be permitted under every selected checkout's effective preset/filter settings. Target selection does not broaden authentication or authorization. Concurrent targets use separate prepared bindings where needed; mutable upstream project state must remain isolated.
 
+### Choose whether workers share a template server
+
+By default, callers in one runtime can reuse a backend connection when the template name, selected checkout paths and rendered runtime configuration match. This includes project templates that omit the `template` options block. Releasing one owner leaves the connection and its state available to remaining callers.
+
+Before upgrading, check whether your backend stores private or mutable state on the connection, such as a selected workspace or conversation history. To keep that state separate, set `"template": { "perClient": true }` on the entry in `mcpTemplates`. Setting `"shareable": false` inside `template` also disables sharing. Separate connections can still access the same files on disk.
+
 ## Assign Each Worker Explicitly
 
 Include an absolute checkout path, or an absolute project-set definition path and selected labels, in every delegated worker's dispatch instructions. For example:

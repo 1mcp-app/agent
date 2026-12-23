@@ -30,7 +30,7 @@ it('isolates owners, verifies backend exit, and persists drain through restart a
       JSON.stringify({
         mcpServers: {},
         mcpTemplates: {
-          fixture: { command: process.execPath, args: [fixture, '{{{project.path}}}'], template: { shareable: true } },
+          fixture: { command: process.execPath, args: [fixture, '{{{project.path}}}'] },
         },
       }),
     );
@@ -191,6 +191,7 @@ it('isolates owners, verifies backend exit, and persists drain through restart a
     expect(releaseB.code, JSON.stringify(releaseB.output)).toBe(0);
     expect(releaseB.output.results[0].complete).toBe(true);
     const pids = (await readFile(path.join(checkout, 'backend-pids.log'), 'utf8')).trim().split('\n').map(Number);
+    expect(pids).toHaveLength(1);
     for (const pid of pids) {
       let exitEvidence: unknown;
       try {

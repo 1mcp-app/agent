@@ -13,12 +13,16 @@ export function withInboundProjectAdmission<T, Args extends readonly unknown[]>(
   work: (...args: Args) => Promise<T>,
 ): (...args: Args) => Promise<T> {
   return withRuntimeAdmission(async (...args: Args) => {
-    if (!getProjectLifecycle()) return work(...args);
+    const lifecycle = getProjectLifecycle();
+    if (!lifecycle) return work(...args);
+    const bindingId = getRequestSession(inbound);
     const manager = ServerManager.current?.getTemplateServerManager?.();
-    const context =
-      getProjectBinding()?.context ?? manager?.getBindingContext?.(getRequestSession(inbound) ?? '') ?? inbound.context;
+    const context = getProjectBinding()?.context ?? manager?.getBindingContext?.(bindingId ?? '') ?? inbound.context;
     try {
-      return await withProjectAdmission(context as ContextData | undefined, () => work(...args));
+      return await withProjectAdmission(context as ContextData | undefined, () => {
+        if (bindingId) lifecycle.useBinding(bindingId);
+        return work(...args);
+      });
     } catch (error) {
       if (error instanceof ProjectDrainingError) throw new MCPError(error.message, error.code, error.data);
       throw error;

@@ -90,6 +90,16 @@ describe('Checkout lifecycle admission', () => {
     });
     expect(lifecycle.status(dir).complete).toBe(true);
   });
+  it('keeps bindings discovered by nested work until the enclosing admission finishes', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'project-nested-'));
+    directories.push(dir);
+    const lifecycle = new ProjectLifecycle(dir);
+    await lifecycle.run([dir], async () => {
+      await lifecycle.run([dir], async () => lifecycle.useBinding('child'));
+      expect(lifecycle.retainedBindings()).toContain('child');
+    });
+    expect(lifecycle.retainedBindings().size).toBe(0);
+  });
   it('reports subscriptions as blockers until their teardown confirms completion', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'project-watch-'));
     directories.push(dir);
