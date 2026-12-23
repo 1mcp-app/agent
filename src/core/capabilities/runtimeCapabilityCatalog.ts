@@ -16,7 +16,7 @@ import {
 } from '@src/core/validation/toolSchemaBoundary.js';
 import { projectToolArguments } from '@src/domains/project-selection/projectPolicy.js';
 import { observeProductRuntimeConfiguration } from '@src/productTelemetry/index.js';
-import { getCatalogCoverageRevision } from '@src/sdk/contracts/catalogCoverageInvalidation.js';
+import { getCatalogCoverageRevision, hasLostCatalogCoverage } from '@src/sdk/contracts/catalogCoverageInvalidation.js';
 import { ErrorCode, type Tool } from '@src/sdk/contracts/index.js';
 import { MCPError } from '@src/utils/core/errorTypes.js';
 
@@ -461,7 +461,9 @@ async function collectRuntimeCapabilityCatalog(
           key,
           connection.capabilities,
           connection.tags,
-          getCatalogCoverageRevision(unwrapBackendSleepAdapter(connection.adapter)),
+          // Coverage revisions are local to one physical adapter. A supervised
+          // wake checks for changed lists before dispatching the retained call.
+          getCatalogCoverageRevision(physicalAdapters.get(key)!),
         ]),
       ]);
     const capturedStamp = observationStamp();
@@ -474,7 +476,14 @@ async function collectRuntimeCapabilityCatalog(
           connection.adapter === capturedAdapters.get(key) &&
           isBackendDiscoverable(connection),
       );
-    const isObservationCurrent = () => capturedStamp === observationStamp();
+    const isObservationCurrent = () => {
+      if (capturedStamp !== observationStamp()) return false;
+      for (const [key, connection] of captured) {
+        const current = unwrapBackendSleepAdapter(connection.adapter);
+        if (current !== physicalAdapters.get(key) && hasLostCatalogCoverage(current)) return false;
+      }
+      return true;
+    };
     const sourceFences: (() => boolean)[] = [];
     const isCurrent = () =>
       isScopeCurrent() && isBackendCurrent() && isObservationCurrent() && sourceFences.every((current) => current());

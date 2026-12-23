@@ -1,6 +1,8 @@
 import { createMockOutboundConnection } from '@test/unit-utils/MockFactories.js';
 
 import { AgentConfigManager } from '@src/core/server/agentConfig.js';
+import { BackendSleep } from '@src/core/server/backendSleep.js';
+import { BackendSleepAdapter } from '@src/core/server/backendSleepAdapter.js';
 import type { OutboundConnection } from '@src/core/types/client.js';
 import { schemaBoundary, SchemaBoundaryError } from '@src/core/validation/schemaBoundary.js';
 import {
@@ -60,6 +62,31 @@ function fixture(reliable = true) {
 afterEach(() => vi.restoreAllMocks());
 
 describe('runtime catalog reuse', () => {
+  it('allows a supervised wake across independent coverage revisions but fences subsequent loss', async () => {
+    const original = fixture();
+    const replacement = fixture();
+    const lifecycle = new BackendSleep({ release: async () => {}, wake: async () => {}, isCurrent: () => true });
+    const physical = original.connection.adapter;
+    reportCatalogSubscriptionCoverage(physical, ['tools']);
+    const adapter = new BackendSleepAdapter(physical, lifecycle);
+    original.connections.set('backend', { ...original.connection, adapter });
+    lifecycle.ready();
+    try {
+      const snapshot = await acquireRuntimeCapabilityCatalog(original.connections, undefined, reuse);
+      const prepared = await snapshot.prepareToolCall('backend_1mcp_echo', {});
+      adapter.current = replacement.connection.adapter;
+      expect(() => prepared.assertCurrent()).not.toThrow();
+      const refreshed = await acquireRuntimeCapabilityCatalog(original.connections, undefined, reuse);
+      expect(refreshed.generation).not.toBe(snapshot.generation);
+      expect(replacement.listings()).toBe(1);
+      reportCatalogCoverageLoss(adapter.current);
+      expect(() => prepared.assertCurrent()).toThrow(RuntimeCatalogBackendChangedError);
+      expect(refreshed.isCurrent()).toBe(false);
+    } finally {
+      lifecycle.stop();
+    }
+  });
+
   it('performs zero listing, admission, cloning and catalog projection work on warm direct and nested calls', async () => {
     const f = fixture();
     const admission = vi.spyOn(schemaBoundary, 'admit');
