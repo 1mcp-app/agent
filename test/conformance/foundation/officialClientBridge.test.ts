@@ -6,6 +6,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 
+import { createTestProcessEnvironment } from '../../../scripts/test-process-environment.mjs';
 import { OFFICIAL_CLIENT_SCENARIOS, officialClientScenarioFamily } from './officialClientScenarioCatalog.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -57,16 +58,23 @@ describe('official client gateway bridge', () => {
         process.execPath,
         [bridge, '/missing-fixture', resolve('build/index.js'), scratch, `${issuer}/mcp`],
         {
-          env: {
-            ...process.env,
-            MCP_CONFORMANCE_SCENARIO: 'auth/pre-registration',
-            MCP_CONFORMANCE_PROTOCOL_VERSION: '2025-11-25',
-            MCP_CONFORMANCE_CONTEXT: JSON.stringify({
-              ownedOAuthIssuer: issuer,
-              ownedOAuthReject: true,
-              client_id: 'registered-client',
-            }),
-          },
+          env: createTestProcessEnvironment(
+            {
+              PATH: process.env.PATH,
+              HOME: scratch,
+              USERPROFILE: scratch,
+              ONE_MCP_CONFIG_DIR: scratch,
+              NODE_ENV: 'test',
+              MCP_CONFORMANCE_SCENARIO: 'auth/pre-registration',
+              MCP_CONFORMANCE_PROTOCOL_VERSION: '2025-11-25',
+              MCP_CONFORMANCE_CONTEXT: JSON.stringify({
+                ownedOAuthIssuer: issuer,
+                ownedOAuthReject: true,
+                client_id: 'registered-client',
+              }),
+            },
+            {},
+          ),
           timeout: 30_000,
         },
       );

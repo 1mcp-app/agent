@@ -13,7 +13,7 @@ import { SDKOAuthServerProvider } from '@src/auth/sdkOAuthServerProvider.js';
 import { ClientManager } from '@src/core/client/clientManager.js';
 import { AgentConfigManager } from '@src/core/server/agentConfig.js';
 import { ClientStatus } from '@src/core/types/index.js';
-import { ADMIN_SESSION_COOKIE_NAME } from '@src/domains/admin/adminIdentityService.js';
+import { ADMIN_SESSION_COOKIE_NAME, AdminIdentityService } from '@src/domains/admin/adminIdentityService.js';
 import type { LegacyRequestId } from '@src/sdk/contracts/index.js';
 import { getLegacyClient, getLegacyTransport } from '@src/sdk/legacy/client/runtime/legacyOutboundConnection.js';
 import { createOAuthRoutes } from '@src/transport/http/routes/oauthRoutes.js';
@@ -229,12 +229,9 @@ it('completes pinned-modern OAuth through production callback and reconnect befo
     expect(tokenRequests).toHaveLength(0);
 
     let now = Date.now();
-    const { routes, session } = await createOAuthAdmin(flow, {
-      runtimeScopeId: 'oauth-full-flow-runtime',
-      storageDir: directory,
-      externalUrl: callbackBase,
-      now: () => new Date(now),
-    });
+    const scope = { runtimeScopeId: 'oauth-full-flow-runtime', storageDir: directory };
+    const admin = new AdminIdentityService({ ...scope, sessionTtlMs: 60_000, now: () => new Date(now) });
+    const { routes, session } = await createOAuthAdmin(flow, admin, { ...scope, externalUrl: callbackBase });
     callbackApp.use('/admin', routes);
     const headers = {
       Cookie: `${ADMIN_SESSION_COOKIE_NAME}=${session.sessionToken}`,
