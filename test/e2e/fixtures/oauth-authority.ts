@@ -1,4 +1,5 @@
 import { auth as modernAuth, type OAuthClientProvider as ModernProvider } from '@modelcontextprotocol/client';
+import { createOAuthAdmin } from '@test/unit-utils/adminOAuth.js';
 
 import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
@@ -17,7 +18,7 @@ import { createCliTokenAuthorization } from '@src/core/context/cliTokenProof.js'
 import { TemplateContextCapabilityStore } from '@src/core/context/templateContextTrust.js';
 import { RuntimeIdentityService } from '@src/core/runtime/runtimeIdentityService.js';
 import { AgentConfigManager } from '@src/core/server/agentConfig.js';
-import { ADMIN_SESSION_COOKIE_NAME, AdminIdentityService } from '@src/domains/admin/adminIdentityService.js';
+import { ADMIN_SESSION_COOKIE_NAME } from '@src/domains/admin/adminIdentityService.js';
 import { createSensitiveOperationLimiter } from '@src/transport/http/middlewares/securityMiddleware.js';
 import { createCliTokenRoute } from '@src/transport/http/routes/cliTokenRoute.js';
 import { createOAuthRoutes } from '@src/transport/http/routes/oauthRoutes.js';
@@ -210,10 +211,11 @@ export async function startAuthoritySurfaceFixture(): Promise<AuthoritySurfaceFi
     revocationOptions: { rateLimit: false },
     clientRegistrationOptions: { rateLimit: false },
   });
-  const admin = new AdminIdentityService({ storageDir, runtimeScopeId: 'oauth-authority-e2e-runtime' });
-  await admin.bootstrapFirstAdmin({ username: 'operator', password: 'correct horse battery staple' });
-  const operatorSession = (await admin.login({ username: 'operator', password: 'correct horse battery staple' }))
-    .sessionToken;
+  const { routes, admin, session } = await createOAuthAdmin(flow, {
+    storageDir,
+    runtimeScopeId: 'oauth-authority-e2e-runtime',
+    externalUrl: baseUrl,
+  });
   const guard = createOperatorConsentGuard(admin, true);
   const oauthRouter = createOAuthRoutes(inboundProvider, undefined, flow, guard);
   app.use(createOperatorConsentRoutes(authRouter, oauthRouter, guard));
@@ -221,11 +223,12 @@ export async function startAuthoritySurfaceFixture(): Promise<AuthoritySurfaceFi
   app.post('/api/auth/cli-token', createSensitiveOperationLimiter(), createCliTokenRoute(inboundProvider));
   app.use('/oauth', oauthRouter);
   app.get('/admin/oauth', (_request, response) => response.type('text').send('OAuth complete'));
+  app.use('/admin', routes);
 
   return {
     baseUrl,
     storageDir,
-    operatorSession,
+    operatorSession: session.sessionToken,
     inboundProvider,
     setUpstreamProvider(nextProvider, era, resourceUrl) {
       provider = nextProvider;
@@ -339,16 +342,7 @@ export async function acquireBrowserGrant(browser: Browser, surface: AuthoritySu
       resource: `${surface.baseUrl}/mcp`,
     }).toString();
     const context = await browser.newContext();
-    await context.addCookies([
-      {
-        name: ADMIN_SESSION_COOKIE_NAME,
-        value: surface.operatorSession,
-        domain: '127.0.0.1',
-        path: '/admin',
-        httpOnly: true,
-        sameSite: 'Strict',
-      },
-    ]);
+    await context.addCookies([operatorCookie(surface)]);
     try {
       const page = await context.newPage();
       await page.goto(authorizationUrl.href);
@@ -386,8 +380,27 @@ export async function acquireCliGrant(surface: AuthoritySurfaceFixture): Promise
   return result.token;
 }
 
+function operatorCookie(surface: AuthoritySurfaceFixture) {
+  return {
+    name: ADMIN_SESSION_COOKIE_NAME,
+    value: surface.operatorSession,
+    domain: '127.0.0.1',
+    path: '/admin',
+    httpOnly: true,
+    sameSite: 'Strict' as const,
+  };
+}
+
 export async function openUpstreamAuthorization(page: Page, surface: AuthoritySurfaceFixture): Promise<URL> {
-  await page.goto(`${surface.baseUrl}/oauth/authorize/same-display-name`);
+  await page.context().addCookies([operatorCookie(surface)]);
+  await page.goto(`${surface.baseUrl}/admin/oauth`);
+  const session = await page.request.get(`${surface.baseUrl}/admin/api/session`);
+  const start = await page.request.post(`${surface.baseUrl}/admin/api/oauth/same-display-name/authorize`, {
+    headers: { 'X-CSRF-Token': (await session.json()).csrfToken, 'Idempotency-Key': 'operator-authorize' },
+    maxRedirects: 0,
+  });
+  if (!start.ok()) throw new Error(`Operator authorization failed with HTTP ${start.status()}`);
+  await page.goto((await start.json()).result.redirectUrl);
   const href = await page.getByRole('link', { name: 'Approve upstream access' }).getAttribute('href');
   if (!href) throw new Error('Upstream authorization fixture did not expose a callback');
   return new URL(href);

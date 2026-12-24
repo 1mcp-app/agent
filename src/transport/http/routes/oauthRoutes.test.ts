@@ -119,29 +119,6 @@ describe('OAuth Routes', () => {
   });
 
   describe('Route Handlers', () => {
-    it('should handle dashboard route', async () => {
-      const router = createOAuthRoutes(mockOAuthProvider);
-
-      // Find dashboard route
-      const dashboardRoute = router.stack.find((layer: any) => layer.route?.path === '/' && layer.route?.methods?.get);
-
-      expect(dashboardRoute).toBeDefined();
-      expect(dashboardRoute?.route?.stack).toBeDefined();
-      expect(dashboardRoute?.route?.stack.length).toBeGreaterThan(0);
-    });
-
-    it('should handle authorize route', async () => {
-      const router = createOAuthRoutes(mockOAuthProvider);
-
-      // Find authorize route
-      const authorizeRoute = router.stack.find(
-        (layer: any) => layer.route?.path === '/authorize/:serverName' && layer.route?.methods?.get,
-      );
-
-      expect(authorizeRoute).toBeDefined();
-      expect(authorizeRoute?.route?.stack).toBeDefined();
-    });
-
     it('should handle callback route', async () => {
       const router = createOAuthRoutes(mockOAuthProvider);
 
@@ -152,18 +129,6 @@ describe('OAuth Routes', () => {
 
       expect(callbackRoute).toBeDefined();
       expect(callbackRoute?.route?.stack).toBeDefined();
-    });
-
-    it('should handle restart route', async () => {
-      const router = createOAuthRoutes(mockOAuthProvider);
-
-      // Find restart route
-      const restartRoute = router.stack.find(
-        (layer: any) => layer.route?.path === '/restart/:serverName' && layer.route?.methods?.post,
-      );
-
-      expect(restartRoute).toBeDefined();
-      expect(restartRoute?.route?.stack).toBeDefined();
     });
 
     it('should handle consent route', async () => {
@@ -195,19 +160,27 @@ describe('OAuth Routes', () => {
       expect(mockOAuthProvider.oauthFlow.getBackendOAuthDashboard).not.toHaveBeenCalled();
     });
 
-    it('preserves OAuth protocol flow routes under the dashboard redirect', async () => {
-      mockOAuthProvider.oauthFlow.startBackendOAuth.mockResolvedValue({
-        status: 'redirect',
-        redirectUrl: 'https://example.com/auth',
-      });
+    it.each(['github', 'unknown'])('only navigates to Admin for a legacy %s authorization link', async (name) => {
       const app = express();
       app.use('/oauth', createOAuthRoutes(mockOAuthProvider));
 
-      const response = await request(await listeners.listen(app)).get('/oauth/authorize/github');
+      const response = await request(await listeners.listen(app)).get(`/oauth/authorize/${name}?action=restart`);
 
       expect(response.status).toBe(302);
-      expect(response.headers.location).toBe('https://example.com/auth');
-      expect(mockOAuthProvider.oauthFlow.startBackendOAuth).toHaveBeenCalledWith({ serverName: 'github' });
+      expect(response.headers.location).toBe('/admin/oauth');
+      expect(mockOAuthProvider.oauthFlow.startBackendOAuth).not.toHaveBeenCalled();
+      expect(mockOAuthProvider.oauthFlow.getBackendOAuthDashboard).not.toHaveBeenCalled();
+    });
+
+    it('retires legacy restart without redirecting the POST when Admin is unavailable', async () => {
+      const app = express();
+      app.use('/oauth', createOAuthRoutes(mockOAuthProvider));
+
+      const response = await request(await listeners.listen(app)).post('/oauth/restart/github');
+
+      expect(response.status).toBe(410);
+      expect(response.headers.location).toBeUndefined();
+      expect(mockOAuthProvider.oauthFlow.restartBackendOAuth).not.toHaveBeenCalled();
     });
 
     it('should handle empty services list through the admin status provider', async () => {
@@ -285,92 +258,6 @@ describe('OAuth Routes', () => {
       expect(dashboard).toEqual({
         status: 'runtime_unavailable',
         errorDescription: 'Backend OAuth runtime is unavailable',
-      });
-    });
-  });
-
-  describe('OAuth Flow', () => {
-    it('should handle authorization request for existing service', async () => {
-      const { ServerManager } = await import('@src/core/server/serverManager.js');
-      mockRequest.params = { serverName: 'test-server' };
-
-      mockOAuthProvider.oauthFlow.startBackendOAuth.mockResolvedValue({
-        status: 'redirect',
-        redirectUrl: 'https://example.com/auth',
-      });
-
-      const router = createOAuthRoutes(mockOAuthProvider);
-      const authorizeRoute = router.stack.find(
-        (layer: any) => layer.route?.path === '/authorize/:serverName' && layer.route?.methods?.get,
-      );
-
-      await authorizeRoute?.route?.stack[0].handle(mockRequest, mockResponse);
-
-      expect(mockOAuthProvider.oauthFlow.startBackendOAuth).toHaveBeenCalledWith({ serverName: 'test-server' });
-      expect(ServerManager.current.getClient).not.toHaveBeenCalled();
-      expect(mockResponse.redirect).toHaveBeenCalledWith('https://example.com/auth');
-    });
-
-    it('should delegate authorization start when no URL is cached', async () => {
-      const { ServerManager } = await import('@src/core/server/serverManager.js');
-      mockRequest.params = { serverName: 'test-server' };
-
-      mockOAuthProvider.oauthFlow.startBackendOAuth.mockResolvedValue({
-        status: 'redirect',
-        redirectUrl: 'https://example.com/generated',
-      });
-
-      const router = createOAuthRoutes(mockOAuthProvider);
-      const authorizeRoute = router.stack.find(
-        (layer: any) => layer.route?.path === '/authorize/:serverName' && layer.route?.methods?.get,
-      );
-
-      await authorizeRoute?.route?.stack[0].handle(mockRequest, mockResponse);
-
-      expect(mockOAuthProvider.oauthFlow.startBackendOAuth).toHaveBeenCalledWith({ serverName: 'test-server' });
-      expect(ServerManager.current.getClient).not.toHaveBeenCalled();
-      expect(mockResponse.redirect).toHaveBeenCalledWith('https://example.com/generated');
-    });
-
-    it('should handle non-existent service', async () => {
-      const { ServerManager } = await import('../../../core/server/serverManager.js');
-      mockRequest.params = { serverName: 'non-existent' };
-
-      mockOAuthProvider.oauthFlow.startBackendOAuth.mockResolvedValue({
-        status: 'service_not_found',
-        errorDescription: 'Service not found',
-      });
-
-      const router = createOAuthRoutes(mockOAuthProvider);
-      const authorizeRoute = router.stack.find(
-        (layer: any) => layer.route?.path === '/authorize/:serverName' && layer.route?.methods?.get,
-      );
-
-      await authorizeRoute?.route?.stack[0].handle(mockRequest, mockResponse);
-
-      expect(mockResponse.status).toHaveBeenCalledWith(404);
-      expect(mockResponse.json).toHaveBeenCalledWith({ error: 'Service not found' });
-      expect(ServerManager.current.getClient).not.toHaveBeenCalled();
-    });
-
-    it('should delegate restart requests to the OAuth flow', async () => {
-      const { ServerManager } = await import('@src/core/server/serverManager.js');
-      mockRequest.params = { serverName: 'test-server' };
-
-      mockOAuthProvider.oauthFlow.restartBackendOAuth.mockResolvedValue({ status: 'restarted' });
-
-      const router = createOAuthRoutes(mockOAuthProvider);
-      const restartRoute = router.stack.find(
-        (layer: any) => layer.route?.path === '/restart/:serverName' && layer.route?.methods?.post,
-      );
-
-      await restartRoute?.route?.stack[0].handle(mockRequest, mockResponse);
-
-      expect(mockOAuthProvider.oauthFlow.restartBackendOAuth).toHaveBeenCalledWith({ serverName: 'test-server' });
-      expect(ServerManager.current.getClient).not.toHaveBeenCalled();
-      expect(mockResponse.json).toHaveBeenCalledWith({
-        success: 'true',
-        message: 'OAuth flow restarted',
       });
     });
   });

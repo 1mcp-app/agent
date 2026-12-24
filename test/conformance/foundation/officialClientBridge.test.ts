@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
 import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { createServer, type IncomingHttpHeaders } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -13,6 +14,76 @@ const bridge = join(here, 'officialClientBridge.mjs');
 const fakeGateway = resolve(here, '../runtime/fixtures/fake-process.mjs');
 
 describe('official client gateway bridge', () => {
+  it('starts upstream OAuth as an operator without forwarding the Admin Session or client token to the issuer', async () => {
+    const scratch = await mkdtemp(join(tmpdir(), 'official-client-operator-'));
+    const approvals: IncomingHttpHeaders[] = [];
+    let issuer = '';
+    const provider = createServer((req, res) => {
+      req.resume();
+      const path = new URL(req.url!, issuer).pathname;
+      res.setHeader('Content-Type', 'application/json');
+      if (path === '/mcp') {
+        res.writeHead(401, {
+          'WWW-Authenticate': `Bearer resource_metadata="${issuer}/.well-known/oauth-protected-resource"`,
+        });
+      } else if (path.includes('oauth-protected-resource')) {
+        res.end(JSON.stringify({ resource: `${issuer}/mcp`, authorization_servers: [issuer] }));
+        return;
+      } else if (path.includes('oauth-authorization-server')) {
+        res.end(
+          JSON.stringify({
+            issuer,
+            authorization_endpoint: `${issuer}/authorize`,
+            token_endpoint: `${issuer}/token`,
+            response_types_supported: ['code'],
+            code_challenge_methods_supported: ['S256'],
+          }),
+        );
+        return;
+      } else if (path === '/authorize') {
+        approvals.push(req.headers);
+        res.writeHead(403);
+      } else {
+        res.writeHead(404);
+      }
+      res.end('{}');
+    });
+    try {
+      await new Promise<void>((resolve) => provider.listen(0, '127.0.0.1', resolve));
+      const address = provider.address();
+      if (!address || typeof address === 'string') throw new Error('No provider address');
+      issuer = `http://127.0.0.1:${address.port}`;
+      await execFileAsync(
+        process.execPath,
+        [bridge, '/missing-fixture', resolve('build/index.js'), scratch, `${issuer}/mcp`],
+        {
+          env: {
+            ...process.env,
+            MCP_CONFORMANCE_SCENARIO: 'auth/pre-registration',
+            MCP_CONFORMANCE_PROTOCOL_VERSION: '2025-11-25',
+            MCP_CONFORMANCE_CONTEXT: JSON.stringify({
+              ownedOAuthIssuer: issuer,
+              ownedOAuthReject: true,
+              client_id: 'registered-client',
+            }),
+          },
+          timeout: 30_000,
+        },
+      );
+      expect(approvals).toHaveLength(1);
+      expect(approvals[0].cookie).toBeUndefined();
+      expect(approvals[0].authorization).toBeUndefined();
+      expect(approvals[0]['x-csrf-token']).toBeUndefined();
+      expect(JSON.parse(await readFile(join(scratch, 'auth%2Fpre-registration.json'), 'utf8'))).toMatchObject({
+        status: 'attempted',
+        reason: 'owned-oauth-rejected',
+      });
+    } finally {
+      await new Promise<void>((resolve) => provider.close(() => resolve()));
+      await rm(scratch, { recursive: true, force: true });
+    }
+  });
+
   it.each(['valid', 'grant-rejected', 'grant-redirect', 'invalid-token', 'admission-rejected'] as const)(
     'owns request-state credential admission and cleanup: %s',
     async (mode) => {

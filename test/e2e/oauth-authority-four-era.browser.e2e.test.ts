@@ -113,6 +113,16 @@ describe('OAuth authority across the four protocol-era cells', () => {
         const grant = await surface.inboundProvider.verifyAccessToken(inboundToken);
         expect(grant.scopes).toContain('tag:allowed');
 
+        for (const action of ['authorize', 'restart']) {
+          const deniedAction = await fetch(`${surface.baseUrl}/admin/api/oauth/same-display-name/${action}`, {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${inboundToken}`, 'Idempotency-Key': `client-only-${action}` },
+            redirect: 'manual',
+          });
+          expect(deniedAction.status).toBe(401);
+          expect(restarted.tokens()?.access_token).toBe('fixture-upstream-access-token');
+        }
+
         let outboundCalls = 0;
         const outbound = createOutbound(upstreamEra, () => {
           outboundCalls++;

@@ -57,41 +57,10 @@ export function createOAuthRoutes(
 
   router.use(createOAuthLimiter());
 
-  /**
-   * OAuth Dashboard - Shows all services and their OAuth status
-   */
-  router.get('/', (_req: Request, res: Response) => {
+  // A legacy link can navigate to Admin, but only an explicit Admin action may start an attempt.
+  router.get(['/', '/authorize/:serverName'], (_req, res) => {
     res.redirect('/admin/oauth');
   });
-
-  /**
-   * Start OAuth authorization for a specific service
-   */
-  const authorizeHandler: RequestHandler = async (req: Request, res: Response) => {
-    try {
-      const { serverName } = req.params;
-
-      const result = await oauthFlow.startBackendOAuth({ serverName });
-      if (result.status === 'redirect') {
-        res.redirect(result.redirectUrl);
-        return;
-      }
-
-      const errorResponse: Record<string, string> = { error: result.errorDescription };
-      if (result.status === 'service_not_found') {
-        res.status(404).json(errorResponse);
-        return;
-      }
-
-      res.status(500).json(errorResponse);
-    } catch (error) {
-      logger.error('oauthRoutes.error.starting.oauth.for.88e8a703', { error: error });
-      const errorResponse: Record<string, string> = { error: 'Failed to start OAuth flow' };
-      res.status(500).json(errorResponse);
-    }
-  };
-
-  router.get('/authorize/:serverName', authorizeHandler);
 
   /**
    * Handle OAuth callback and trigger reconnection
@@ -142,34 +111,9 @@ export function createOAuthRoutes(
     }
   });
 
-  /**
-   * Restart OAuth flow for a service
-   */
-  const restartHandler: RequestHandler = async (req: Request, res: Response) => {
-    const { serverName } = req.params;
-    try {
-      const result = await oauthFlow.restartBackendOAuth({ serverName });
-      if (result.status === 'restarted') {
-        const successResponse: Record<string, string> = { success: 'true', message: 'OAuth flow restarted' };
-        res.json(successResponse);
-        return;
-      }
-
-      const errorResponse: Record<string, string> = { error: result.errorDescription };
-      if (result.status === 'service_not_found') {
-        res.status(404).json(errorResponse);
-        return;
-      }
-
-      res.status(500).json(errorResponse);
-    } catch (error) {
-      logger.error('oauthRoutes.error.restarting.oauth.for.c39e1d9b', { error: error });
-      const errorResponse: Record<string, string> = { error: 'Failed to restart OAuth flow' };
-      res.status(500).json(errorResponse);
-    }
-  };
-
-  router.post('/restart/:serverName', restartHandler);
+  router.post('/restart/:serverName', (_req, res) => {
+    res.status(410).json({ error: 'OAuth restart has moved to the Admin Console at /admin/oauth' });
+  });
 
   /**
    * Handle consent form submission for OAuth authorization
