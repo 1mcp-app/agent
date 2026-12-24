@@ -14,7 +14,7 @@ import {
 import type { LegacyConnectionId, LegacySdkAdapter } from '@src/sdk/contracts/index.js';
 
 import { type Browser, chromium } from 'playwright';
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, onTestFinished, vi } from 'vitest';
 
 import {
   acquireBrowserGrant,
@@ -57,6 +57,7 @@ describe('OAuth authority across the four protocol-era cells', () => {
     '%s inbound / %s upstream binds OAuth before code exchange and keeps inbound permission independent',
     async (inboundEra, upstreamEra) => {
       const upstream = await startUpstreamAuthorityFixture();
+      onTestFinished(() => upstream.close());
       const surface = await startAuthoritySurfaceFixture();
       const providers = [];
       try {
@@ -66,8 +67,10 @@ describe('OAuth authority across the four protocol-era cells', () => {
         await startProviderAuthorization(initial, upstreamEra, upstream.resourceUrl);
         const authorizationUrl = new URL(initial.getAuthorizationUrl()!);
         const page = await browser.newPage();
+        const firstCallback = await openUpstreamAuthorization(page, surface);
+        expect(firstCallback.searchParams.get('state')).not.toBe(authorizationUrl.searchParams.get('state'));
         const completedCallback = await openUpstreamAuthorization(page, surface);
-        expect(completedCallback.searchParams.get('state')).not.toBe(authorizationUrl.searchParams.get('state'));
+        expect(completedCallback.searchParams.get('state')).not.toBe(firstCallback.searchParams.get('state'));
         const callback = new URL(`${surface.baseUrl}/oauth/callback/same-display-name`);
         callback.search = new URLSearchParams({
           state: completedCallback.searchParams.get('state')!,
@@ -159,7 +162,6 @@ describe('OAuth authority across the four protocol-era cells', () => {
       } finally {
         for (const provider of providers) provider.shutdown();
         await surface.close();
-        await upstream.close();
       }
     },
     30_000,

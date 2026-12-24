@@ -200,46 +200,56 @@ export async function startAuthoritySurfaceFixture(): Promise<AuthoritySurfaceFi
   app.use(express.json());
   const server = createServer(app);
   const baseUrl = await listen(server);
-  const issuerUrl = new URL(`${baseUrl}/`);
-  const authRouter = mcpAuthRouter({
-    provider: inboundProvider,
-    issuerUrl,
-    baseUrl: issuerUrl,
-    scopesSupported: ['tag:allowed'],
-    authorizationOptions: { rateLimit: false },
-    tokenOptions: { rateLimit: false },
-    revocationOptions: { rateLimit: false },
-    clientRegistrationOptions: { rateLimit: false },
-  });
-  const scope = { storageDir, runtimeScopeId: 'oauth-authority-e2e-runtime' };
-  const admin = new AdminIdentityService({ ...scope, sessionTtlMs: 60_000 });
-  const { routes, session } = await createOAuthAdmin(flow, admin, { ...scope, externalUrl: baseUrl });
-  const guard = createOperatorConsentGuard(admin, true);
-  const oauthRouter = createOAuthRoutes(inboundProvider, undefined, flow, guard);
-  app.use(createOperatorConsentRoutes(authRouter, oauthRouter, guard));
-  app.use(authRouter);
-  app.post('/api/auth/cli-token', createSensitiveOperationLimiter(), createCliTokenRoute(inboundProvider));
-  app.use('/oauth', oauthRouter);
-  app.get('/admin/oauth', (_request, response) => response.type('text').send('OAuth complete'));
-  app.use('/admin', routes);
-
-  return {
-    baseUrl,
-    storageDir,
-    operatorSession: session.sessionToken,
-    inboundProvider,
-    setUpstreamProvider(nextProvider, era, resourceUrl) {
-      provider = nextProvider;
-      upstreamEra = era;
-      upstreamResourceUrl = resourceUrl;
-    },
-    async close() {
-      configGetter.mockRestore();
-      inboundProvider.shutdown();
+  async function close() {
+    configGetter.mockRestore();
+    inboundProvider.shutdown();
+    try {
       await closeServer(server);
+    } finally {
       fs.rmSync(storageDir, { recursive: true, force: true });
-    },
-  };
+    }
+  }
+
+  try {
+    const issuerUrl = new URL(`${baseUrl}/`);
+    const authRouter = mcpAuthRouter({
+      provider: inboundProvider,
+      issuerUrl,
+      baseUrl: issuerUrl,
+      scopesSupported: ['tag:allowed'],
+      authorizationOptions: { rateLimit: false },
+      tokenOptions: { rateLimit: false },
+      revocationOptions: { rateLimit: false },
+      clientRegistrationOptions: { rateLimit: false },
+    });
+    const scope = { storageDir, runtimeScopeId: 'oauth-authority-e2e-runtime' };
+    const admin = new AdminIdentityService({ ...scope, sessionTtlMs: 60_000 });
+    const { routes, session } = await createOAuthAdmin(flow, admin, { ...scope, externalUrl: baseUrl });
+    const guard = createOperatorConsentGuard(admin, true);
+    const oauthRouter = createOAuthRoutes(inboundProvider, undefined, flow, guard);
+    app.use(createOperatorConsentRoutes(authRouter, oauthRouter, guard));
+    app.use(authRouter);
+    app.post('/api/auth/cli-token', createSensitiveOperationLimiter(), createCliTokenRoute(inboundProvider));
+    app.use('/oauth', oauthRouter);
+    app.get('/admin/oauth', (_request, response) => response.type('text').send('OAuth complete'));
+    app.use('/admin', routes);
+
+    return {
+      baseUrl,
+      storageDir,
+      operatorSession: session.sessionToken,
+      inboundProvider,
+      setUpstreamProvider(nextProvider, era, resourceUrl) {
+        provider = nextProvider;
+        upstreamEra = era;
+        upstreamResourceUrl = resourceUrl;
+      },
+      close,
+    };
+  } catch (error) {
+    await close();
+    throw error;
+  }
 }
 
 export function createUpstreamProvider(options: {
@@ -394,7 +404,10 @@ export async function openUpstreamAuthorization(page: Page, surface: AuthoritySu
   await page.goto(`${surface.baseUrl}/admin/oauth`);
   const session = await page.request.get(`${surface.baseUrl}/admin/api/session`);
   const start = await page.request.post(`${surface.baseUrl}/admin/api/oauth/same-display-name/authorize`, {
-    headers: { 'X-CSRF-Token': (await session.json()).csrfToken, 'Idempotency-Key': 'operator-authorize' },
+    headers: {
+      'X-CSRF-Token': (await session.json()).csrfToken,
+      'Idempotency-Key': randomBytes(16).toString('base64url'),
+    },
     maxRedirects: 0,
   });
   if (!start.ok()) throw new Error(`Operator authorization failed with HTTP ${start.status()}`);

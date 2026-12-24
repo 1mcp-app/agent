@@ -3689,7 +3689,7 @@ describe('admin routes', () => {
     const response = await (
       await request(app)
     )
-      .post('/admin/api/oauth/context7%3A0123456789abcdef/authorize')
+      .post('/admin/api/oauth/%20context7%3A0123456789abcdef%20/authorize')
       .set('Cookie', cookie)
       .set('X-CSRF-Token', csrfToken)
       .set('Idempotency-Key', 'oauth-authorize-success')
@@ -3702,11 +3702,11 @@ describe('admin routes', () => {
       ok: true,
       replayed: false,
       result: {
-        serviceId: 'context7:0123456789abcdef',
+        serviceId: ' context7:0123456789abcdef ',
         redirectUrl: 'https://provider.example/authorize',
       },
     });
-    expect(oauthFlow.startBackendOAuth).toHaveBeenCalledWith({ serverName: 'context7:0123456789abcdef' });
+    expect(oauthFlow.startBackendOAuth).toHaveBeenCalledWith({ serverName: ' context7:0123456789abcdef ' });
   });
 
   it('restarts the exact backend OAuth service through authenticated, CSRF-protected Admin Operations', async () => {
@@ -3744,7 +3744,7 @@ describe('admin routes', () => {
     const response = await (
       await request(app)
     )
-      .post('/admin/api/oauth/context7%3A0123456789abcdef/restart')
+      .post('/admin/api/oauth/%20context7%3A0123456789abcdef%20/restart')
       .set('Cookie', cookie)
       .set('X-CSRF-Token', csrfToken)
       .set('Idempotency-Key', 'oauth-restart-success');
@@ -3753,39 +3753,40 @@ describe('admin routes', () => {
     expect(response.body).toMatchObject({
       ok: true,
       result: {
-        serviceId: 'context7:0123456789abcdef',
+        serviceId: ' context7:0123456789abcdef ',
         redirectUrl: 'https://provider.example/restart',
       },
     });
-    expect(oauthFlow.restartBackendOAuth).toHaveBeenCalledWith({ serverName: 'context7:0123456789abcdef' });
+    expect(oauthFlow.restartBackendOAuth).toHaveBeenCalledWith({ serverName: ' context7:0123456789abcdef ' });
   });
 
-  it.each(['authorize', 'restart'] as const)(
-    'rejects invalid OAuth service IDs before %s operations',
-    async (action) => {
-      await adminService.bootstrapFirstAdmin({ username: 'operator', password: 'correct horse battery staple' });
-      const app = mountAdminRoutes();
-      const loginResponse = await (
-        await request(app)
-      )
-        .post('/admin/api/session/login')
-        .send({ username: 'operator', password: 'correct horse battery staple' });
-      const serviceId = 'a'.repeat(257);
+  it.each([
+    ['authorize', 'a'.repeat(257)],
+    ['restart', 'a'.repeat(257)],
+    ['authorize', '   '],
+    ['restart', '   '],
+  ])('rejects invalid OAuth service IDs before %s operations (case %#)', async (action, serviceId) => {
+    await adminService.bootstrapFirstAdmin({ username: 'operator', password: 'correct horse battery staple' });
+    const app = mountAdminRoutes();
+    const loginResponse = await (
+      await request(app)
+    )
+      .post('/admin/api/session/login')
+      .send({ username: 'operator', password: 'correct horse battery staple' });
 
-      const response = await (
-        await request(app)
-      )
-        .post(`/admin/api/oauth/${serviceId}/${action}`)
-        .set('Cookie', loginResponse.headers['set-cookie']?.[0] as string)
-        .set('X-CSRF-Token', loginResponse.body.csrfToken as string)
-        .set('Idempotency-Key', `oauth-${action}-invalid-service`);
+    const response = await (
+      await request(app)
+    )
+      .post(`/admin/api/oauth/${encodeURIComponent(serviceId)}/${action}`)
+      .set('Cookie', loginResponse.headers['set-cookie']?.[0] as string)
+      .set('X-CSRF-Token', loginResponse.body.csrfToken as string)
+      .set('Idempotency-Key', `oauth-${action}-invalid-service`);
 
-      expect(response.status).toBe(400);
-      expect(response.body).toEqual({ error: 'backend_oauth_service_id_invalid' });
-      expect(oauthFlow.startBackendOAuth).not.toHaveBeenCalled();
-      expect(oauthFlow.restartBackendOAuth).not.toHaveBeenCalled();
-    },
-  );
+    expect(response.status).toBe(400);
+    expect(response.body).toEqual({ error: 'backend_oauth_service_id_invalid' });
+    expect(oauthFlow.startBackendOAuth).not.toHaveBeenCalled();
+    expect(oauthFlow.restartBackendOAuth).not.toHaveBeenCalled();
+  });
 
   it.each([
     {
