@@ -18,7 +18,7 @@ import { createCliTokenAuthorization } from '@src/core/context/cliTokenProof.js'
 import { TemplateContextCapabilityStore } from '@src/core/context/templateContextTrust.js';
 import { RuntimeIdentityService } from '@src/core/runtime/runtimeIdentityService.js';
 import { AgentConfigManager } from '@src/core/server/agentConfig.js';
-import { ADMIN_SESSION_COOKIE_NAME } from '@src/domains/admin/adminIdentityService.js';
+import { ADMIN_SESSION_COOKIE_NAME, AdminIdentityService } from '@src/domains/admin/adminIdentityService.js';
 import { createSensitiveOperationLimiter } from '@src/transport/http/middlewares/securityMiddleware.js';
 import { createCliTokenRoute } from '@src/transport/http/routes/cliTokenRoute.js';
 import { createOAuthRoutes } from '@src/transport/http/routes/oauthRoutes.js';
@@ -211,11 +211,9 @@ export async function startAuthoritySurfaceFixture(): Promise<AuthoritySurfaceFi
     revocationOptions: { rateLimit: false },
     clientRegistrationOptions: { rateLimit: false },
   });
-  const { routes, admin, session } = await createOAuthAdmin(flow, {
-    storageDir,
-    runtimeScopeId: 'oauth-authority-e2e-runtime',
-    externalUrl: baseUrl,
-  });
+  const scope = { storageDir, runtimeScopeId: 'oauth-authority-e2e-runtime' };
+  const admin = new AdminIdentityService({ ...scope, sessionTtlMs: 60_000 });
+  const { routes, session } = await createOAuthAdmin(flow, admin, { ...scope, externalUrl: baseUrl });
   const guard = createOperatorConsentGuard(admin, true);
   const oauthRouter = createOAuthRoutes(inboundProvider, undefined, flow, guard);
   app.use(createOperatorConsentRoutes(authRouter, oauthRouter, guard));
