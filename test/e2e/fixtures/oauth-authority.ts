@@ -2,6 +2,7 @@ import { auth as modernAuth, type OAuthClientProvider as ModernProvider } from '
 import { createOAuthAdmin } from '@test/unit-utils/adminOAuth.js';
 
 import { createHash, randomBytes } from 'node:crypto';
+import { once } from 'node:events';
 import fs from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import os from 'node:os';
@@ -140,7 +141,18 @@ export async function startUpstreamAuthorityFixture(): Promise<UpstreamAuthority
 }
 
 export async function startAuthoritySurfaceFixture(): Promise<AuthoritySurfaceFixture> {
+  const cleanup = new AsyncDisposableStack();
+  try {
+    return await setUpAuthoritySurface(cleanup);
+  } catch (error) {
+    await cleanup.disposeAsync();
+    throw error;
+  }
+}
+
+async function setUpAuthoritySurface(cleanup: AsyncDisposableStack): Promise<AuthoritySurfaceFixture> {
   const storageDir = fs.mkdtempSync(path.join(os.tmpdir(), '1mcp-oauth-authority-e2e-'));
+  cleanup.defer(() => fs.rmSync(storageDir, { recursive: true, force: true }));
   const config = AgentConfigManager.getInstance();
   const getConfig = config.get.bind(config);
   const configGetter = vi.spyOn(config, 'get').mockImplementation((key) => {
@@ -148,11 +160,13 @@ export async function startAuthoritySurfaceFixture(): Promise<AuthoritySurfaceFi
     if (key === 'features') return { ...getConfig('features'), auth: true };
     return getConfig(key);
   });
+  cleanup.defer(() => configGetter.mockRestore());
   new TemplateContextCapabilityStore({
     storageDir,
     runtimeScopeId: new RuntimeIdentityService({ storageDir }).getRuntimeScopeId(),
   }).getOrCreate();
   const inboundProvider = new SDKOAuthServerProvider(storageDir, 'oauth-authority-e2e-runtime');
+  cleanup.defer(() => inboundProvider.shutdown());
   let provider: SDKOAuthClientProvider | undefined;
   let upstreamEra: OAuthEra = 'modern';
   let upstreamResourceUrl = '';
@@ -199,57 +213,45 @@ export async function startAuthoritySurfaceFixture(): Promise<AuthoritySurfaceFi
   app.use(express.urlencoded({ extended: false }));
   app.use(express.json());
   const server = createServer(app);
+  cleanup.defer(async () => {
+    if (server.listening) await closeServer(server);
+  });
   const baseUrl = await listen(server);
-  async function close() {
-    configGetter.mockRestore();
-    inboundProvider.shutdown();
-    try {
-      await closeServer(server);
-    } finally {
-      fs.rmSync(storageDir, { recursive: true, force: true });
-    }
-  }
+  const issuerUrl = new URL(`${baseUrl}/`);
+  const authRouter = mcpAuthRouter({
+    provider: inboundProvider,
+    issuerUrl,
+    baseUrl: issuerUrl,
+    scopesSupported: ['tag:allowed'],
+    authorizationOptions: { rateLimit: false },
+    tokenOptions: { rateLimit: false },
+    revocationOptions: { rateLimit: false },
+    clientRegistrationOptions: { rateLimit: false },
+  });
+  const scope = { storageDir, runtimeScopeId: 'oauth-authority-e2e-runtime' };
+  const admin = new AdminIdentityService({ ...scope, sessionTtlMs: 60_000 });
+  const { routes, session } = await createOAuthAdmin(flow, admin, { ...scope, externalUrl: baseUrl });
+  const guard = createOperatorConsentGuard(admin, true);
+  const oauthRouter = createOAuthRoutes(inboundProvider, undefined, flow, guard);
+  app.use(createOperatorConsentRoutes(authRouter, oauthRouter, guard));
+  app.use(authRouter);
+  app.post('/api/auth/cli-token', createSensitiveOperationLimiter(), createCliTokenRoute(inboundProvider));
+  app.use('/oauth', oauthRouter);
+  app.get('/admin/oauth', (_request, response) => response.type('text').send('OAuth complete'));
+  app.use('/admin', routes);
 
-  try {
-    const issuerUrl = new URL(`${baseUrl}/`);
-    const authRouter = mcpAuthRouter({
-      provider: inboundProvider,
-      issuerUrl,
-      baseUrl: issuerUrl,
-      scopesSupported: ['tag:allowed'],
-      authorizationOptions: { rateLimit: false },
-      tokenOptions: { rateLimit: false },
-      revocationOptions: { rateLimit: false },
-      clientRegistrationOptions: { rateLimit: false },
-    });
-    const scope = { storageDir, runtimeScopeId: 'oauth-authority-e2e-runtime' };
-    const admin = new AdminIdentityService({ ...scope, sessionTtlMs: 60_000 });
-    const { routes, session } = await createOAuthAdmin(flow, admin, { ...scope, externalUrl: baseUrl });
-    const guard = createOperatorConsentGuard(admin, true);
-    const oauthRouter = createOAuthRoutes(inboundProvider, undefined, flow, guard);
-    app.use(createOperatorConsentRoutes(authRouter, oauthRouter, guard));
-    app.use(authRouter);
-    app.post('/api/auth/cli-token', createSensitiveOperationLimiter(), createCliTokenRoute(inboundProvider));
-    app.use('/oauth', oauthRouter);
-    app.get('/admin/oauth', (_request, response) => response.type('text').send('OAuth complete'));
-    app.use('/admin', routes);
-
-    return {
-      baseUrl,
-      storageDir,
-      operatorSession: session.sessionToken,
-      inboundProvider,
-      setUpstreamProvider(nextProvider, era, resourceUrl) {
-        provider = nextProvider;
-        upstreamEra = era;
-        upstreamResourceUrl = resourceUrl;
-      },
-      close,
-    };
-  } catch (error) {
-    await close();
-    throw error;
-  }
+  return {
+    baseUrl,
+    storageDir,
+    operatorSession: session.sessionToken,
+    inboundProvider,
+    setUpstreamProvider(nextProvider, era, resourceUrl) {
+      provider = nextProvider;
+      upstreamEra = era;
+      upstreamResourceUrl = resourceUrl;
+    },
+    close: () => cleanup.disposeAsync(),
+  };
 }
 
 export function createUpstreamProvider(options: {
@@ -431,7 +433,7 @@ async function postForm(url: string, fields: Record<string, string>): Promise<Re
 }
 
 async function listen(server: Server): Promise<string> {
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  await once(server.listen(0, '127.0.0.1'), 'listening');
   const address = server.address();
   if (!address || typeof address === 'string') throw new Error('Fixture server did not bind a TCP port');
   return `http://127.0.0.1:${address.port}`;

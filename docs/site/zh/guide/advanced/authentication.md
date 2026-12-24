@@ -63,9 +63,11 @@ Admin Console 是独立的访问面。其浏览器路由使用 Admin Session 登
 
 ### 迁移旧链接和表单
 
+迁移到管理控制台前，请检查 `mcpServers` 中的后端名称。控制台要求服务 ID 不超过 256 个字符，且至少包含一个非空白字符。如果名称不符合要求，请改用简短且唯一的名称，更新所有引用，然后重新加载配置。请将服务提供商处注册的回调 URL 改为使用新名称。更名后可能需要重新授权。
+
 - 将指向 `/oauth` 或 `/oauth/authorize/:serverName` 的书签改为 `/admin/oauth`。旧链接只会打开控制台。即使已经登录，也需要手动选择操作。
 - 移除发送 `POST /oauth/restart/:serverName` 的表单或脚本。该端点返回 `410 Gone`，不会重定向。请打开控制台并选择 **Restart**。
-- 保留在服务提供商处注册的回调路径 `/oauth/callback/:serverName`。MCP 客户端使用的独立授权流程 `/authorize` 不变。
+- 如果名称没有变化，请保留在服务提供商处注册的回调路径 `/oauth/callback/:serverName`。MCP 客户端使用的独立授权流程 `/authorize` 不变。
 
 ## 基于标签的范围验证
 
