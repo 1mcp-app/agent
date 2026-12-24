@@ -53,9 +53,11 @@ Manage upstream OAuth in the Admin Console at `/admin/oauth`. These credentials 
 
 ### Migrating legacy links and forms
 
+Before switching to the Admin Console, check the backend names in `mcpServers`. The console accepts service IDs up to 256 characters long with at least one non-whitespace character. If a name falls outside those limits, choose a short, unique name, update references to it, and reload the configuration. Update the registered callback URL to use the new name. You may need to authorize the backend again.
+
 - Replace bookmarks to `/oauth` or `/oauth/authorize/:serverName` with `/admin/oauth`. The old links only open the console. Even if you are signed in, you must select an action.
 - Remove forms or scripts that send `POST /oauth/restart/:serverName`. The endpoint returns `410 Gone` without redirecting. Open the console and select **Restart** instead.
-- Keep the provider's registered callback at `/oauth/callback/:serverName`. The separate `/authorize` flow for MCP clients is unchanged.
+- For unchanged names, keep the provider's registered callback at `/oauth/callback/:serverName`. The separate `/authorize` flow for MCP clients is unchanged.
 
 ## Tag-Based Scope Validation
 
