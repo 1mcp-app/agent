@@ -216,8 +216,9 @@ describe('McpAvailabilityMiddleware - Tag Filtering', () => {
   });
 
   it('should allow new sessions when one backend has failed but others are still loading', () => {
-    // Reproduces GitHub issue #798: a single terminal-failed backend must not cause a 503
-    // while the remaining backends are still initializing (Loading/Pending state).
+    // Startup race: when one backend has already reached a terminal Failed state but
+    // others are still in Loading/Pending, hasPartialAvailability must be true so the
+    // session can proceed rather than returning 503 to every new connection.
     const serverStates = new Map<string, ServerLoadingInfo>([
       ['figma', { name: 'figma', state: LoadingState.Failed, retryCount: 3 }],
       ['server1', { name: 'server1', state: LoadingState.Loading, retryCount: 0 }],
@@ -255,6 +256,46 @@ describe('McpAvailabilityMiddleware - Tag Filtering', () => {
     expect(req.mcpAvailability?.unavailableServers).toEqual(['figma']);
     expect(req.mcpAvailability?.loadingServers).toEqual(['server1', 'server2', 'server3', 'server4']);
     expect(req.mcpAvailability?.hasPartialAvailability).toBe(true);
+  });
+
+  it('should return 503 when the granted scope includes only the failed backend', () => {
+    // Grant boundary: even with allowPartialAvailability: true, a scope that resolves
+    // to only a single failed backend must still produce 503.  The loading-server
+    // inclusion must not bleed through to servers outside the caller's grant.
+    const serverStates = new Map<string, ServerLoadingInfo>([
+      ['figma', { name: 'figma', state: LoadingState.Failed, retryCount: 3 }],
+      ['server1', { name: 'server1', state: LoadingState.Loading, retryCount: 0 }],
+    ]);
+
+    const transportConfig: Record<string, MCPServerParams> = {
+      figma: { type: 'sse', url: 'https://mcp.figma.com/mcp', tags: ['figma-only'] },
+      server1: { type: 'stdio', command: 'test1', tags: ['server1-only'] },
+    };
+
+    vi.mocked(mockStateTracker!.getAllServerStates).mockReturnValue(serverStates);
+    vi.mocked(mockStateTracker!.getServerState).mockImplementation(
+      (name: string) => serverStates.get(name) || undefined,
+    );
+    vi.mocked(mockConfigManager!.getTransportConfig).mockReturnValue(transportConfig);
+    // Tag filter restricts the request to only the figma backend (which has already failed).
+    vi.mocked(getValidatedTags).mockReturnValue(['figma-only']);
+
+    const middleware = createMcpAvailabilityMiddleware(mockLoadingManager as McpLoadingManager, {
+      allowPartialAvailability: true,
+    });
+    middleware(req as McpRequest, res as Response, next);
+
+    // 503 must be returned because the in-scope backend has failed and no in-scope
+    // backend is loading or available.
+    expect(res.status).toHaveBeenCalledWith(503);
+    expect(next).not.toHaveBeenCalled();
+
+    // Verify the response payload reflects exactly one scoped, failed backend.
+    const jsonCall = vi.mocked(res.json).mock.calls[0]?.[0] as {
+      details?: { total: number; failed: number };
+    };
+    expect(jsonCall?.details?.total).toBe(1);
+    expect(jsonCall?.details?.failed).toBe(1);
   });
 
   it('should include all servers when no tags are requested', () => {
