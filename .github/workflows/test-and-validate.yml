@@ -18,6 +18,10 @@ on:
   workflow_dispatch:
   workflow_call:
     inputs:
+      release_ref:
+        description: Validated release source for candidate-specific lifecycle checks.
+        required: false
+        type: string
       checkout_ref:
         description: Ref to check out for reusable CI runs.
         required: false
@@ -365,6 +369,7 @@ jobs:
     uses: ./.github/workflows/cooperative-runtime.yml
     with:
       checkout_ref: ${{ inputs.checkout_ref }}
+      release_ref: ${{ inputs.release_ref }}
     permissions:
       contents: read
 
