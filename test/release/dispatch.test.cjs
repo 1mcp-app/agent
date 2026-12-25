@@ -193,3 +193,47 @@ test('stable maintenance dispatch selects only the matching minor line', (t) => 
   assert.equal(outputs.npm_tag, 'maintenance-0.40');
   assert.equal(outputs.docker_raw_tag, 'v0.40');
 });
+
+test('fresh maintenance metadata cannot be pushed behind the branch or npm channel', (t) => {
+  const workflow = parse(fs.readFileSync('.github/workflows/update-version.yml', 'utf8'));
+  const commit = workflow.jobs['update-version'].steps.find((step) => step.run?.includes('git push origin'));
+  assert.ok(commit.run.includes('release-publications.cjs check-metadata'));
+  assert.ok(commit.run.indexOf('check-metadata') < commit.run.indexOf('git commit'));
+  assert.equal(commit.env.WORKFLOW_SHA, '${{ github.sha }}');
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'maintenance-metadata-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const preload = path.join(directory, 'readbacks.cjs');
+  fs.writeFileSync(
+    preload,
+    `
+    require('node:child_process').execFileSync = (command, args) => {
+      if (command !== 'git' || args.join(' ') !== 'show HEAD:package.json') throw new Error('Unexpected command');
+      return JSON.stringify({version: process.env.BRANCH_VERSION});
+    };
+    global.fetch = async () => Response.json({'dist-tags': {'maintenance-0.40': process.env.NPM_VERSION}});
+  `,
+  );
+  for (const [branch, npm, status] of [
+    ['0.40.4', '0.40.4', 0],
+    ['0.40.6', '0.40.4', 1],
+    ['0.40.4', '0.40.10', 1],
+    ['0.40.4', '0.41.0', 1],
+  ]) {
+    const result = spawnSync(
+      process.execPath,
+      ['--require', preload, 'scripts/release-publications.cjs', 'check-metadata'],
+      {
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          RELEASE_REF: 'release-0.40',
+          VERSION: '0.40.5',
+          BRANCH_VERSION: branch,
+          NPM_VERSION: npm,
+        },
+      },
+    );
+    assert.equal(result.status, status, result.stderr);
+    if (status !== 0) assert.match(result.stderr, /maintenance/);
+  }
+});

@@ -804,3 +804,33 @@ test('a superseded maintenance candidate cannot replace the current patch during
     }
   }
 });
+
+test('both stable writers preflight both shared OCI minor aliases before publication and recovery', async (t) => {
+  for (const identity of [stable, maintenance]) {
+    for (const phase of ['versions', 'promote']) {
+      for (const alias of ['v1.2', 'v1.2-lite']) {
+        const f = fixture(t, identity, phase === 'promote');
+        const read = f.options.dockerReadback;
+        f.options.dockerReadback = (reference) =>
+          reference.endsWith(':' + alias)
+            ? { annotations: { 'org.opencontainers.image.version': '1.2.10' } }
+            : read(reference);
+        await assert.rejects(main(phase, f.options), /Newer patch already owns.*OCI/);
+        assert.deepEqual(f.writes, []);
+      }
+    }
+  }
+});
+
+test('promotion rechecks the minor alias if it changed during npm propagation', async (t) => {
+  const f = fixture(t, maintenance, true);
+  const read = f.options.dockerReadback;
+  let reads = 0;
+  f.options.dockerReadback = (reference) => {
+    if (!reference.endsWith(':v1.2-lite')) return read(reference);
+    reads++;
+    return { annotations: { 'org.opencontainers.image.version': reads === 1 ? '1.2.2' : '1.2.4' } };
+  };
+  await assert.rejects(main('promote', f.options), /Newer patch already owns.*OCI/);
+  assert.deepEqual(f.writes, ['alias:npm']);
+});

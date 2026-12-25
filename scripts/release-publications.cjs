@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
 const { setTimeout: delay } = require('node:timers/promises');
+const { validateReleaseInputs } = require('./validate-release-inputs.cjs');
 const { candidate, currentCandidate, checksum, loadArtifacts } = require('./release-artifacts.cjs');
 function run(command, args) {
   return execFileSync(command, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
@@ -96,14 +97,27 @@ function checkMaintenanceChannel(identity, tags) {
   if (!identity.channel.startsWith('maintenance-')) return;
   const current = tags[identity.channel];
   if (current === undefined) return;
-  const [major, minor, patch] = identity.version.split('.');
-  const match = /^(\d+)\.(\d+)\.(0|[1-9]\d*)$/.exec(current);
+  checkPatch(identity.version, current, 'npm maintenance channel');
+}
+function checkPatch(version, current, source) {
+  const [major, minor, patch] = version.split('.');
+  const match = typeof current === 'string' && /^(\d+)\.(\d+)\.(0|[1-9]\d*)$/.exec(current);
   if (!match || match[1] !== major || match[2] !== minor) {
-    throw new Error('Unexpected npm maintenance channel version; stop for maintainer reconciliation');
+    throw new Error(`Unexpected ${source} version; stop for maintainer reconciliation`);
   }
   if (BigInt(match[3]) > BigInt(patch)) {
-    throw new Error('Newer patch already owns the npm maintenance channel');
+    throw new Error(`Newer patch already owns the ${source}`);
   }
+}
+async function checkMaintenanceMetadata() {
+  const { RELEASE_REF: targetRef, VERSION: version } = process.env;
+  const policy = validateReleaseInputs({ targetRef, version, tagExists: () => false });
+  if (!policy.npmTag.startsWith('maintenance-')) throw new Error('Expected a stable maintenance release');
+  // The working tree already contains the proposed version. HEAD still identifies the original branch tip.
+  const branchVersion = JSON.parse(run('git', ['show', 'HEAD:package.json'])).version;
+  validateReleaseInputs({ targetRef, version: branchVersion, tagExists: () => false });
+  checkPatch(version, branchVersion.split('-')[0], 'maintenance branch');
+  checkMaintenanceChannel({ version, channel: policy.npmTag }, await npmTagsReadback());
 }
 async function waitForNpmAlias(readTags, identity, previous, wait) {
   await pollNpmReadback(
@@ -161,6 +175,15 @@ async function main(command, options = {}) {
   const readGithub = options.ghApi || ghApi;
   const repository = options.repository || process.env.GITHUB_REPOSITORY;
   const image = `ghcr.io/${repository.toLowerCase()}`;
+  const [major, minor] = identity.version.split('.');
+  const minorAliases = identity.version.includes('-') ? [] : [`v${major}.${minor}`, `v${major}.${minor}-lite`];
+  function readAlias(alias) {
+    const manifest = readOci(`${image}:${alias}`);
+    if (manifest !== null && minorAliases.includes(alias)) {
+      checkPatch(identity.version, manifest.annotations?.['org.opencontainers.image.version'], `OCI alias ${alias}`);
+    }
+    return manifest;
+  }
   const recovery = options.recovery ?? process.env.RECOVERY === 'true';
   const state = fs.existsSync(statePath)
     ? JSON.parse(fs.readFileSync(statePath, 'utf8'))
@@ -305,6 +328,7 @@ async function main(command, options = {}) {
           }
         }
       }
+      minorAliases.forEach(readAlias);
       const needsChannelCheck = npmDecision === 'publish-missing' || identity.channel.startsWith('maintenance-');
       const priorNpmTags = needsChannelCheck ? await readTags() : {};
       checkMaintenanceChannel(identity, priorNpmTags);
@@ -385,6 +409,7 @@ async function main(command, options = {}) {
     else if (command === 'promote') {
       // Re-query every versioned identity immediately before aliases, including recovery.
       await verifyVersions();
+      minorAliases.forEach(readAlias);
       const priorNpmTags = await readTags();
       checkMaintenanceChannel(identity, priorNpmTags);
       if (priorNpmTags[identity.channel] !== identity.version) {
@@ -396,7 +421,7 @@ async function main(command, options = {}) {
       for (const target of ['basic', 'extended']) {
         const digest = state.publications[`oci-${target}`].digest;
         for (const alias of aliasNames(identity, target)) {
-          const priorAlias = readOci(`${image}:${alias}`);
+          const priorAlias = readAlias(alias);
           const priorDigest = priorAlias
             ? execute('docker', [
                 'buildx',
@@ -443,9 +468,12 @@ async function main(command, options = {}) {
     throw error;
   }
 }
-if (require.main === module)
-  main(process.argv[2]).catch((error) => {
+if (require.main === module) {
+  const command = process.argv[2];
+  const operation = command === 'check-metadata' ? checkMaintenanceMetadata() : main(command);
+  operation.catch((error) => {
     console.error(error.message);
     process.exitCode = 1;
   });
+}
 module.exports = { dockerReadback, main, verifyNpm, verifyOci, aliasNames, publicationDecision };
