@@ -184,6 +184,31 @@ describe('SearchEngine', () => {
       expect(result[0].name).toBe('database-connector');
     });
 
+    it('should include Streamable HTTP remotes and packages in the HTTP filter', () => {
+      const servers: RegistryServer[] = [
+        ...mockServers,
+        {
+          ...mockServers[0],
+          name: 'http-package',
+          remotes: undefined,
+          packages: [{ identifier: 'http-package', registryType: 'npm', transport: { type: 'streamable-http' } }],
+        },
+        {
+          ...mockServers[0],
+          name: 'legacy-http',
+          remotes: [{ type: 'http', url: 'https://example.test/mcp' }],
+        },
+      ];
+
+      const result = searchEngine.filterByTransport(servers, 'http');
+      expect(result.map((server) => server.name)).toEqual([
+        'file-manager',
+        'legacy-files',
+        'http-package',
+        'legacy-http',
+      ]);
+    });
+
     it('should return all servers for empty transport', () => {
       const result = searchEngine.filterByTransport(mockServers, '');
       expect(result).toHaveLength(mockServers.length);
