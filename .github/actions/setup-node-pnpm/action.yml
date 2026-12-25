@@ -1,6 +1,9 @@
 name: 'Setup Node.js and pnpm'
 description: 'Reusable setup for Node.js and pnpm with dependency installation'
 inputs:
+  build-sea:
+    description: 'Use a Node version compatible with single executable packaging'
+    default: 'false'
   registry-url:
     description: 'Registry URL for npm'
     required: false
@@ -21,10 +24,13 @@ runs:
       with:
         run_install: false
 
+    # On Intel macOS, postject shifts __thread_data but not __thread_bss in
+    # Node 24.24.0. dyld aborts before main. Verify packaged startup before unpinning.
     - name: Setup Node.js with dependency cache
       if: inputs.cache-deps == 'true'
       uses: actions/setup-node@v6
       with:
+        node-version: ${{ inputs.build-sea == 'true' && runner.os == 'macOS' && runner.arch == 'X64' && '24.23.0' || '' }}
         node-version-file: .node-version
         cache: pnpm
         package-manager-cache: false
@@ -34,6 +40,7 @@ runs:
       if: inputs.cache-deps != 'true'
       uses: actions/setup-node@v6
       with:
+        node-version: ${{ inputs.build-sea == 'true' && runner.os == 'macOS' && runner.arch == 'X64' && '24.23.0' || '' }}
         node-version-file: .node-version
         package-manager-cache: false
         registry-url: ${{ inputs.registry-url }}
