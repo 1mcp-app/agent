@@ -119,10 +119,10 @@ describe('publish-to-npm workflow', () => {
     expect(publication).not.toHaveProperty('working-directory');
   });
   it.each([
-    ['release-pipeline.yml', 'package'],
-    ['build-binaries.yml', 'binaries'],
-    ['build-docker-images.yml', 'docker'],
-  ])('%s records artifacts with the trusted channel policy', (file, job) => {
+    ['release-pipeline.yml', 'package', '${{ needs.validate.outputs.release_ref }}'],
+    ['build-binaries.yml', 'binaries', "${{ inputs.release_ref || 'main' }}"],
+    ['build-docker-images.yml', 'docker', '${{ inputs.release_ref }}'],
+  ])('%s records artifacts with the trusted channel policy', (file, job, releaseRef) => {
     const artifactWorkflow = parse(fs.readFileSync(`.github/workflows/${file}`, 'utf8'));
     const steps = artifactWorkflow.jobs[job].steps;
     const policyIndex = steps.findIndex((step: { with?: { path?: string } }) => step.with?.path === '.release-policy');
@@ -131,9 +131,7 @@ describe('publish-to-npm workflow', () => {
     const records = steps.filter((step: { run?: string }) => step.run?.includes('release-artifacts.cjs'));
     expect(records.length).toBeGreaterThan(0);
     for (const step of records) {
-      expect(step.env.RELEASE_REF).toBe(
-        job === 'package' ? '${{ needs.validate.outputs.release_ref }}' : '${{ inputs.release_ref }}',
-      );
+      expect(step.env.RELEASE_REF).toBe(releaseRef);
       expect(steps.indexOf(step)).toBeGreaterThan(policyIndex);
       expect(step.run).toContain('node .release-policy/scripts/release-artifacts.cjs');
       expect(step.run).not.toContain('node scripts/release-artifacts.cjs');

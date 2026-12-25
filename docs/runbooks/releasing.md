@@ -37,7 +37,7 @@ Dispatch the current policy on `main` and select the matching release branch as 
 gh workflow run release-pipeline.yml --repo 1mcp-app/agent --ref main -f target_ref=release-0.40 -f version=0.40.5
 ```
 
-Record the current default aliases before dispatch. Verify npm `maintenance-0.40` resolves to `0.40.5`, and OCI `v0.40` and `v0.40-lite` point to the digests of `v0.40.5` and `v0.40.5-lite`. The GitHub release is stable and created with `--latest=false`. Confirm npm `latest`, OCI `latest`, `lite`, `v0`, `v0-lite`, and GitHub latest remain unchanged. Recovery follows the same source-specific policy.
+Record the current default aliases before dispatch. Verify npm `maintenance-0.40` resolves to `0.40.5`, and OCI `v0.40` and `v0.40-lite` point to the digests of `v0.40.5` and `v0.40.5-lite`. The GitHub release is stable and created with `--latest=false`. Confirm npm `latest`, OCI `latest`, `lite`, `v0`, `v0-lite`, and GitHub latest remain unchanged. Recovery follows the same source-specific policy. Publication and promotion stop if the npm maintenance tag already points to a newer patch or an unexpected version. Reconcile the observed channel before retrying. Recovery cannot authorize a rollback.
 
 ### Evidence retention
 

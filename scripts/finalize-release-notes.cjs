@@ -30,7 +30,15 @@ function finalizeReleaseNotes({ content, versionTag, previousTag, npmTag, releas
     throw new Error(`Release notes do not compare ${previousTag}...${versionTag}.`);
   }
 
-  if (!policy.isPrerelease && releaseRef !== 'main') {
+  // Older templates recognize only a fixed set of prereleases and also print global stable aliases.
+  if (policy.isPrerelease) {
+    return content
+      .replace('# Stable version', '# Pre-release version - use specific version tag')
+      .replaceAll('@1mcp/agent@latest', '@1mcp/agent@next')
+      .replace(/^docker pull ghcr\.io\/1mcp-app\/agent:(?:latest|lite)\r?$(?:\n)?/gm, '');
+  }
+
+  if (releaseRef !== 'main') {
     return content
       .replaceAll('@1mcp/agent@latest', `@1mcp/agent@${npmTag}`)
       .replaceAll('ghcr.io/1mcp-app/agent:latest', `ghcr.io/1mcp-app/agent:${policy.dockerRawTag}`)

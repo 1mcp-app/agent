@@ -36,6 +36,34 @@ describe('finalizeReleaseNotes', () => {
     expect(() => finalizeReleaseNotes({ ...input, npmTag: 'maintenance-0.41' })).toThrow(/npm_tag/);
   });
 
+  it.each(['main', 'release-0.40'])(
+    'corrects historical stable instructions for a custom prerelease on %s',
+    (releaseRef) => {
+      const notes = finalizeReleaseNotes({
+        releaseRef,
+        versionTag: 'v0.40.5-canary',
+        previousTag: 'v0.40.4',
+        npmTag: 'next',
+        content: [
+          'releases/download/v0.40.5-canary/archive',
+          'compare/v0.40.4...v0.40.5-canary',
+          '# Stable version',
+          'docker pull ghcr.io/1mcp-app/agent:v0.40.5-canary',
+          'docker pull ghcr.io/1mcp-app/agent:latest',
+          'docker pull ghcr.io/1mcp-app/agent:v0.40.5-canary-lite',
+          'docker pull ghcr.io/1mcp-app/agent:lite',
+          'npm install -g @1mcp/agent@latest',
+        ].join('\n'),
+      });
+      expect(notes).toContain('npm install -g @1mcp/agent@next');
+      expect(notes).not.toMatch(/Stable version|latest|:lite/);
+      expect(notes.match(/^docker pull .*$/gm)).toEqual([
+        'docker pull ghcr.io/1mcp-app/agent:v0.40.5-canary',
+        'docker pull ghcr.io/1mcp-app/agent:v0.40.5-canary-lite',
+      ]);
+    },
+  );
+
   it('keeps prerelease npm instructions on the next tag', () => {
     const content = [
       '> **Pre-release Version**: This is a pre-release build. Use `@next` tag for NPM.',

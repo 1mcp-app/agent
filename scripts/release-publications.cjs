@@ -92,6 +92,19 @@ async function npmTagsReadback(timeoutMs = 30000) {
     throw new Error('npm tag readback ambiguous: malformed registry metadata');
   return tags;
 }
+function checkMaintenanceChannel(identity, tags) {
+  if (!identity.channel.startsWith('maintenance-')) return;
+  const current = tags[identity.channel];
+  if (current === undefined) return;
+  const [major, minor, patch] = identity.version.split('.');
+  const match = /^(\d+)\.(\d+)\.(0|[1-9]\d*)$/.exec(current);
+  if (!match || match[1] !== major || match[2] !== minor) {
+    throw new Error('Unexpected npm maintenance channel version; stop for maintainer reconciliation');
+  }
+  if (BigInt(match[3]) > BigInt(patch)) {
+    throw new Error('Newer patch already owns the npm maintenance channel');
+  }
+}
 async function waitForNpmAlias(readTags, identity, previous, wait) {
   await pollNpmReadback(
     readTags,
@@ -292,8 +305,10 @@ async function main(command, options = {}) {
           }
         }
       }
+      const needsChannelCheck = npmDecision === 'publish-missing' || identity.channel.startsWith('maintenance-');
+      const priorNpmTags = needsChannelCheck ? await readTags() : {};
+      checkMaintenanceChannel(identity, priorNpmTags);
       if (npmDecision === 'publish-missing') {
-        const priorNpmTags = await readTags();
         // Publishing moves the public channel immediately, even if a later registry fails.
         mark('aliases', 'npm', { status: 'attempting', tag: identity.channel, version: identity.version });
         mark('publications', 'npm', { status: 'attempting' });
@@ -371,6 +386,7 @@ async function main(command, options = {}) {
       // Re-query every versioned identity immediately before aliases, including recovery.
       await verifyVersions();
       const priorNpmTags = await readTags();
+      checkMaintenanceChannel(identity, priorNpmTags);
       if (priorNpmTags[identity.channel] !== identity.version) {
         mark('aliases', 'npm', { status: 'attempting', tag: identity.channel });
         execute('npm', ['dist-tag', 'add', `@1mcp/agent@${identity.version}`, identity.channel]);

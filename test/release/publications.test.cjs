@@ -69,6 +69,7 @@ function fixture(t, identity = stable, existing = false) {
   const writes = [];
   const npmCommands = [];
   let npmAlias = '0.9.0';
+  if (identity === maintenance) npmAlias = existing ? '1.2.2' : undefined;
   const options = {
     identity,
     records,
@@ -791,4 +792,15 @@ test('maintenance promotion rejects state from another release channel before mo
   fs.writeFileSync(f.options.statePath, JSON.stringify({ ...stable, publications: {}, aliases: {} }));
   await assert.rejects(main('promote', f.options), /Publication state mismatch/);
   assert.deepEqual(f.writes, []);
+});
+
+test('a superseded maintenance candidate cannot replace the current patch during publication or recovery', async (t) => {
+  for (const phase of ['versions', 'promote']) {
+    for (const current of ['1.2.10', '1.3.0', '1.2.4-rc.1']) {
+      const f = fixture(t, maintenance, phase === 'promote');
+      f.options.npmTagsReadback = async () => ({ [maintenance.channel]: current });
+      await assert.rejects(main(phase, f.options), /maintenance channel/);
+      assert.deepEqual(f.writes, []);
+    }
+  }
 });

@@ -108,7 +108,7 @@ jobs:
         if: inputs.release_sha != ''
         shell: bash
         env:
-          RELEASE_REF: ${{ inputs.release_ref }}
+          RELEASE_REF: ${{ inputs.release_ref || 'main' }}
           RELEASE_SHA: ${{ inputs.release_sha }}
           VERSION: ${{ inputs.version }}
         run: node .release-policy/scripts/release-artifacts.cjs candidate
@@ -176,7 +176,7 @@ jobs:
         if: inputs.release_sha != ''
         shell: bash
         env:
-          RELEASE_REF: ${{ inputs.release_ref }}
+          RELEASE_REF: ${{ inputs.release_ref || 'main' }}
           RELEASE_SHA: ${{ inputs.release_sha }}
           VERSION: ${{ inputs.version }}
           ARTIFACT_KIND: sea-${{ matrix.platform }}
