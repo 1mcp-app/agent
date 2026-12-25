@@ -150,7 +150,7 @@ export class SchemaBoundary {
       };
       signal?.addEventListener('abort', job.abort, { once: true });
       // Queue waiting is bounded independently of hostile worker execution.
-      job.timer = setTimeout(job.abort, SCHEMA_LIMITS.shutdownMs);
+      job.timer = setTimeout(job.abort, SCHEMA_LIMITS.readyMs);
       this.queue.push(job);
       this.schedule();
     });
@@ -162,8 +162,16 @@ export class SchemaBoundary {
           try {
             this.spawn();
           } catch {
+            // Isolate creation can fail transiently under resource pressure. Keep queued jobs:
+            // each job's own bounded readyMs wait decides when the boundary is unavailable, and
+            // the replacement timer retries the spawn. Dropping the queue here turned one failed
+            // new Worker() into a fatal server-startup abort.
             this.replacementAfter = Date.now() + 1000;
-            for (const job of this.queue.splice(0)) this.finish(job, 'schema_evaluation_unavailable');
+            if (!this.replacementTimer)
+              this.replacementTimer = setTimeout(() => {
+                this.replacementTimer = undefined;
+                this.schedule();
+              }, 1000);
             break;
           }
         }
@@ -207,7 +215,7 @@ export class SchemaBoundary {
     });
     const slot: Slot = { worker, ready: false };
     this.slots.add(slot);
-    const startup = setTimeout(() => this.remove(slot, 'schema_evaluation_unavailable'), SCHEMA_LIMITS.shutdownMs);
+    const startup = setTimeout(() => this.remove(slot, 'schema_evaluation_unavailable'), SCHEMA_LIMITS.readyMs);
     worker.on(
       'message',
       (message: { ready?: boolean; id?: number; compiled?: boolean; valid?: boolean; error?: SchemaFailureCode }) => {
