@@ -184,3 +184,12 @@ test('recovery CLI accepts versioned protocol gates and rejects unsuccessful pro
     assert.notEqual(dispatch(t, { RECOVERY_RUN_ID: '123' }, { gates: invalid }).result.status, 0);
   }
 });
+
+test('stable maintenance dispatch selects only the matching minor line', (t) => {
+  const { result, outputs } = dispatch(t, { VERSION: '0.40.5', TARGET_REF: 'release-0.40' });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(outputs.release_ref, 'release-0.40');
+  assert.equal(outputs.is_prerelease, 'false');
+  assert.equal(outputs.npm_tag, 'maintenance-0.40');
+  assert.equal(outputs.docker_raw_tag, 'v0.40');
+});

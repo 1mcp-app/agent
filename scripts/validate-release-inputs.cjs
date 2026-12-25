@@ -100,6 +100,7 @@ function validateReleaseInputs({ targetRef, version, tagExists = defaultTagExist
     throw new Error(`${releaseType} release ${version} must run from main or ${expectedReleaseBranch}.`);
   }
 
+  const maintenance = !isPrerelease && targetRef === expectedReleaseBranch;
   const versionTag = `v${version}`;
   if (tagExists(versionTag)) {
     throw new Error(`Release tag ${versionTag} already exists.`);
@@ -111,8 +112,8 @@ function validateReleaseInputs({ targetRef, version, tagExists = defaultTagExist
     targetRef,
     expectedReleaseBranch,
     isPrerelease,
-    npmTag: resolveNpmTag(releaseChannel),
-    dockerRawTag: isPrerelease ? releaseChannel : 'latest',
+    npmTag: maintenance ? `maintenance-${major}.${minor}` : resolveNpmTag(releaseChannel),
+    dockerRawTag: releaseChannel ?? (maintenance ? `v${major}.${minor}` : 'latest'),
   };
 }
 

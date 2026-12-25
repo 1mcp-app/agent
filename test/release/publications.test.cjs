@@ -8,8 +8,9 @@ const { main, aliasNames, dockerReadback, publicationDecision } = require('../..
 const { resolveDispatch, verifyRecoveryRun, resolveCandidateSource } = require('../../scripts/release-recovery.cjs');
 const { summarize } = require('../../scripts/release-summary.cjs');
 const sha = 'a'.repeat(40);
-const stable = { sha, version: '1.2.3', channel: 'latest', versionTag: 'v1.2.3' };
-const beta = { sha, version: '1.2.3-beta.1', channel: 'next', versionTag: 'v1.2.3-beta.1' };
+const stable = { sha, releaseRef: 'main', version: '1.2.3', channel: 'latest', versionTag: 'v1.2.3' };
+const beta = { sha, releaseRef: 'main', version: '1.2.3-beta.1', channel: 'next', versionTag: 'v1.2.3-beta.1' };
+const maintenance = { ...stable, releaseRef: 'release-1.2', channel: 'maintenance-1.2' };
 function fixture(t, identity = stable, existing = false) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'release-fixture-'));
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
@@ -490,17 +491,17 @@ function recoveryFixture(identity = stable, releaseRef = 'main') {
 }
 
 test('recovery derives stable, beta and maintenance identity using only the original run ID', () => {
-  for (const identity of [stable, beta]) {
-    for (const source of ['main', 'release-1.2']) {
-      const { run, summary } = recoveryFixture(identity, source);
-      const result = resolveDispatch({ runId: '123', targetRef: 'main', version: '' }, (runId) =>
-        verifyRecoveryRun(run, summary, '1mcp-app/agent', runId),
-      );
-      assert.deepEqual(result.identity, identity);
-      assert.equal(result.policy.targetRef, source);
-      assert.equal(result.policy.version, identity.version);
-    }
+  for (const identity of [stable, beta, maintenance, { ...beta, releaseRef: 'release-1.2' }]) {
+    const { run, summary } = recoveryFixture(identity, identity.releaseRef);
+    const result = resolveDispatch({ runId: '123', targetRef: 'main', version: '' }, (runId) =>
+      verifyRecoveryRun(run, summary, '1mcp-app/agent', runId),
+    );
+    assert.deepEqual(result.identity, identity);
+    assert.equal(result.policy.targetRef, identity.releaseRef);
+    assert.equal(result.policy.version, identity.version);
   }
+  const { run, summary } = recoveryFixture(stable, 'release-1.2');
+  assert.throws(() => verifyRecoveryRun(run, summary, '1mcp-app/agent', '123'), /channel mismatch/);
 });
 
 test('recovery rejects foreign, untested, chained, malformed or conflicting run evidence', () => {
@@ -566,6 +567,14 @@ test('retained SEA build configuration is not a publication identity', (t) => {
   assert.equal(loadArtifacts(f.directory, stable).length, 10);
   const manifestPath = path.join(f.directory, 'sea-darwin-x64.json');
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+  for (const mismatch of [
+    { channel: undefined },
+    { channel: maintenance.channel },
+    { releaseRef: maintenance.releaseRef },
+  ]) {
+    fs.writeFileSync(manifestPath, JSON.stringify({ ...manifest, ...mismatch }));
+    assert.throws(() => loadArtifacts(f.directory, stable), /mismatch/);
+  }
   manifest.sha = 'b'.repeat(40);
   fs.writeFileSync(manifestPath, JSON.stringify(manifest));
   assert.throws(() => loadArtifacts(f.directory, stable), /Candidate SHA mismatch/);
@@ -754,4 +763,32 @@ test('trusted resolver compares raw action bytes rather than decoded replacement
     () => resolveCandidateSource({ sha, version: stable.version, npmTag: 'latest', releaseRef: 'main' }, git),
     /owner must align/,
   );
+});
+
+test('maintenance publishes and recovers only the line aliases, keeping the default release untouched', async (t) => {
+  for (const existing of [false, true]) {
+    const f = fixture(t, maintenance, existing);
+    const execute = f.options.run;
+    f.options.run = (command, args) => {
+      if (command === 'gh' && args[1] === 'create') {
+        assert.ok(args.includes('--latest=false'));
+        assert.ok(!args.includes('--prerelease'));
+      }
+      if (command === 'npm' && args[0] === 'dist-tag') assert.equal(args.at(-1), 'maintenance-1.2');
+      return execute(command, args);
+    };
+    await main('versions', f.options);
+    await main('promote', f.options);
+    const state = JSON.parse(fs.readFileSync(f.options.statePath));
+    assert.equal(state.aliases.npm.tag, 'maintenance-1.2');
+    assert.deepEqual(Object.keys(state.aliases).sort(), ['npm', 'oci-v1.2', 'oci-v1.2-lite']);
+    assert.ok(!f.writes.includes('alias:github'));
+  }
+});
+
+test('maintenance promotion rejects state from another release channel before moving aliases', async (t) => {
+  const f = fixture(t, maintenance, true);
+  fs.writeFileSync(f.options.statePath, JSON.stringify({ ...stable, publications: {}, aliases: {} }));
+  await assert.rejects(main('promote', f.options), /Publication state mismatch/);
+  assert.deepEqual(f.writes, []);
 });

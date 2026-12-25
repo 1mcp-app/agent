@@ -1,11 +1,11 @@
 #!/usr/bin/env node
 
 const fs = require('fs');
+const { validateReleaseInputs } = require('./validate-release-inputs.cjs');
 
 const VERSION_TAG_REGEX = /^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$/;
-const NPM_TAG_REGEX = /^(latest|next)$/;
 
-function validateInputs({ versionTag, previousTag, npmTag }) {
+function validateInputs({ versionTag, previousTag, npmTag, releaseRef }) {
   if (!VERSION_TAG_REGEX.test(versionTag)) {
     throw new Error('version_tag must be a v-prefixed semver tag.');
   }
@@ -14,13 +14,13 @@ function validateInputs({ versionTag, previousTag, npmTag }) {
     throw new Error('previous_tag must be a v-prefixed semver tag.');
   }
 
-  if (!NPM_TAG_REGEX.test(npmTag)) {
-    throw new Error('npm_tag must be latest or next.');
-  }
+  const policy = validateReleaseInputs({ targetRef: releaseRef, version: versionTag.slice(1), tagExists: () => false });
+  if (policy.npmTag !== npmTag) throw new Error('npm_tag must match the release source and version.');
+  return policy;
 }
 
-function finalizeReleaseNotes({ content, versionTag, previousTag, npmTag }) {
-  validateInputs({ versionTag, previousTag, npmTag });
+function finalizeReleaseNotes({ content, versionTag, previousTag, npmTag, releaseRef = 'main' }) {
+  const policy = validateInputs({ versionTag, previousTag, npmTag, releaseRef });
 
   if (!content.includes(`releases/download/${versionTag}`)) {
     throw new Error(`Release notes do not link to ${versionTag} downloads.`);
@@ -28,6 +28,13 @@ function finalizeReleaseNotes({ content, versionTag, previousTag, npmTag }) {
 
   if (!content.includes(`compare/${previousTag}...${versionTag}`)) {
     throw new Error(`Release notes do not compare ${previousTag}...${versionTag}.`);
+  }
+
+  if (!policy.isPrerelease && releaseRef !== 'main') {
+    return content
+      .replaceAll('@1mcp/agent@latest', `@1mcp/agent@${npmTag}`)
+      .replaceAll('ghcr.io/1mcp-app/agent:latest', `ghcr.io/1mcp-app/agent:${policy.dockerRawTag}`)
+      .replaceAll('ghcr.io/1mcp-app/agent:lite', `ghcr.io/1mcp-app/agent:${policy.dockerRawTag}-lite`);
   }
 
   return content
@@ -47,7 +54,13 @@ if (require.main === module) {
 
   try {
     const content = fs.readFileSync(inputPath, 'utf8');
-    const finalized = finalizeReleaseNotes({ content, versionTag, previousTag, npmTag });
+    const finalized = finalizeReleaseNotes({
+      content,
+      versionTag,
+      previousTag,
+      npmTag,
+      releaseRef: process.env.RELEASE_REF,
+    });
     fs.writeFileSync(outputPath, finalized, 'utf8');
     console.log(`Finalized release notes for ${versionTag}.`);
   } catch (error) {

@@ -3,10 +3,39 @@ import { describe, expect, it } from 'vitest';
 
 const require = createRequire(import.meta.url);
 const { finalizeReleaseNotes } = require('../../scripts/finalize-release-notes.cjs') as {
-  finalizeReleaseNotes: (args: { content: string; versionTag: string; previousTag: string; npmTag: string }) => string;
+  finalizeReleaseNotes: (args: {
+    content: string;
+    versionTag: string;
+    previousTag: string;
+    npmTag: string;
+    releaseRef?: string;
+  }) => string;
 };
 
 describe('finalizeReleaseNotes', () => {
+  it('rewrites historical stable install commands for the maintenance line', () => {
+    const input = {
+      content: [
+        'releases/download/v0.40.5/archive',
+        'compare/v0.40.4...v0.40.5',
+        'npm install -g @1mcp/agent@latest',
+        'docker pull ghcr.io/1mcp-app/agent:latest',
+        'docker pull ghcr.io/1mcp-app/agent:lite',
+      ].join('\n'),
+      versionTag: 'v0.40.5',
+      previousTag: 'v0.40.4',
+      npmTag: 'maintenance-0.40',
+      releaseRef: 'release-0.40',
+    };
+    const notes = finalizeReleaseNotes(input);
+    expect(notes).toContain('npm install -g @1mcp/agent@maintenance-0.40');
+    expect(notes).toContain('docker pull ghcr.io/1mcp-app/agent:v0.40\n');
+    expect(notes).toContain('docker pull ghcr.io/1mcp-app/agent:v0.40-lite');
+    expect(notes).not.toMatch(/latest|:lite/);
+    expect(() => finalizeReleaseNotes({ ...input, npmTag: 'latest' })).toThrow(/npm_tag/);
+    expect(() => finalizeReleaseNotes({ ...input, npmTag: 'maintenance-0.41' })).toThrow(/npm_tag/);
+  });
+
   it('keeps prerelease npm instructions on the next tag', () => {
     const content = [
       '> **Pre-release Version**: This is a pre-release build. Use `@next` tag for NPM.',
@@ -35,7 +64,7 @@ describe('finalizeReleaseNotes', () => {
         previousTag: 'v1.2.2',
         npmTag,
       }),
-    ).toThrow('npm_tag must be latest or next.');
+    ).toThrow(/npm_tag/);
   });
 
   it('rejects release notes that point at the wrong download tag', () => {

@@ -128,6 +128,7 @@ function aliasNames(identity, target) {
     return target === 'extended' ? [identity.version.slice(identity.version.indexOf('-') + 1).split('.')[0]] : [];
   const [major, minor] = identity.version.split('.');
   const suffix = target === 'basic' ? '-lite' : '';
+  if (identity.releaseRef !== 'main') return [`v${major}.${minor}${suffix}`];
   return [target === 'basic' ? 'lite' : 'latest', `v${major}${suffix}`, `v${major}.${minor}${suffix}`];
 }
 function publicationDecision(observed, recovery) {
@@ -151,6 +152,9 @@ async function main(command, options = {}) {
   const state = fs.existsSync(statePath)
     ? JSON.parse(fs.readFileSync(statePath, 'utf8'))
     : { ...identity, publications: {}, aliases: {}, recovery, status: 'in-progress' };
+  for (const key of ['sha', 'version', 'releaseRef', 'channel']) {
+    if (state[key] !== identity[key]) throw new Error(`Publication state mismatch: ${key}`);
+  }
   state.phase = command;
   const save = () => fs.writeFileSync(statePath, JSON.stringify(state, null, 2) + '\n');
   const mark = (section, name, value) => {
@@ -403,7 +407,7 @@ async function main(command, options = {}) {
           mark('aliases', `oci-${alias}`, { status: 'verified', digest });
         }
       }
-      if (!identity.version.includes('-')) {
+      if (identity.channel === 'latest') {
         if (readGithub(`${endpoint}/releases/latest`)?.tag_name !== identity.versionTag) {
           mark('aliases', 'github-latest', { status: 'attempting' });
           execute('gh', ['release', 'edit', identity.versionTag, '--repo', repository, '--latest']);
