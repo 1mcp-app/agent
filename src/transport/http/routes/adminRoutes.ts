@@ -98,7 +98,7 @@ const adminOAuthReturnOriginSchema = z
   }, 'Expected a canonical HTTP(S) origin')
   .pipe(z.url({ protocol: /^https?$/ }));
 const adminOAuthServiceParamsSchema = z.object({
-  serviceId: z.string().trim().min(1).max(256),
+  serviceId: z.string().max(256).regex(/\S/),
 });
 const backendLogSnapshotQuerySchema = z.object({
   sourceId: z.string().trim().min(1).max(256).optional(),

@@ -51,14 +51,14 @@ const PLATFORM_CONFIGS = {
     output: '1mcp.exe',
     steps: [
       'node -e "require(\'fs\').copyFileSync(process.execPath, \'1mcp.exe\')"',
-      'npx postject 1mcp.exe NODE_SEA_BLOB sea-prep.blob --sentinel-fuse NODE_SEA_FUSE_fce680ab2cc467b6e072b8b5df1996b2'
+      'node node_modules/postject/dist/cli.js 1mcp.exe NODE_SEA_BLOB sea-prep.blob --sentinel-fuse NODE_SEA_FUSE_fce680ab2cc467b6e072b8b5df1996b2'
     ]
   },
   'win32-arm64': {
     output: '1mcp.exe',
     steps: [
       'node -e "require(\'fs\').copyFileSync(process.execPath, \'1mcp.exe\')"',
-      'npx postject 1mcp.exe NODE_SEA_BLOB sea-prep.blob --sentinel-fuse NODE_SEA_FUSE_fce680ab2cc467b6e072b8b5df1996b2'
+      'node node_modules/postject/dist/cli.js 1mcp.exe NODE_SEA_BLOB sea-prep.blob --sentinel-fuse NODE_SEA_FUSE_fce680ab2cc467b6e072b8b5df1996b2'
     ]
   }
 };

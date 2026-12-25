@@ -43,30 +43,21 @@ Reusing any consumed refresh token revokes the entire family and every access to
 
 ## OAuth Management Dashboard
 
-Once authentication is enabled, you can use the OAuth Management Dashboard to manage the authorization flow with your backend services. The dashboard is available at the `/oauth` endpoint of your agent's URL (e.g., `http://localhost:3050/oauth`).
-
-The dashboard allows you to:
-
-- View the connection status of all your backend services.
-- Initiate the OAuth flow for services that require authorization.
-- Approve or deny authorization requests.
-
-Here's a preview of the management dashboard:
-
-![OAuth Management Dashboard](/images/auth-management.png)
-
-When you initiate the authorization flow, you will be prompted to approve or deny the request:
-
-![OAuth Authorize Application](/images/oauth-authorize-application.png)
+Manage upstream OAuth in the Admin Console at `/admin/oauth`. These credentials are shared by the Runtime Scope, so only an operator with an active Admin Session can start or restart authorization. The console includes the session's CSRF token with each action. An MCP client token cannot approve these actions.
 
 ### Authorization Walkthrough
 
-1.  **Navigate to the Dashboard**: Open your browser and go to `http://localhost:3050/oauth` (or your custom URL).
-2.  **Identify Pending Services**: Look for any services with a status of "Awaiting OAuth".
-3.  **Initiate Authorization**: Click the "Authorize" button next to the service.
-4.  **Grant Consent**: You will be redirected to the service's authorization page. Log in if necessary and grant the requested permissions.
-5.  **Approve in Dashboard**: Back in the 1MCP dashboard, you will see a prompt to approve the connection. Click "Approve".
-6.  **Verify Connection**: The service's status should now change to "Connected", and its tools will be available to clients.
+1. Open `/admin/oauth` and sign in with an Admin Account. If the Admin Console is disabled, browser authorization is unavailable.
+2. Find the backend and select **Authorize** to continue a pending authorization or **Restart** to begin again. Restart can interrupt the backend connection.
+3. Follow the provider's instructions to grant access. When you return to the console, check that the backend is connected.
+
+### Migrating legacy links and forms
+
+Before switching to the Admin Console, check the backend names in `mcpServers`. The console accepts service IDs up to 256 characters long with at least one non-whitespace character. If a name falls outside those limits, choose a short, unique name, update references to it, and reload the configuration. Update the registered callback URL to use the new name. You may need to authorize the backend again.
+
+- Replace bookmarks to `/oauth` or `/oauth/authorize/:serverName` with `/admin/oauth`. The old links only open the console. Even if you are signed in, you must select an action.
+- Remove forms or scripts that send `POST /oauth/restart/:serverName`. The endpoint returns `410 Gone` without redirecting. Open the console and select **Restart** instead.
+- For unchanged names, keep the provider's registered callback at `/oauth/callback/:serverName`. The separate `/authorize` flow for MCP clients is unchanged.
 
 ## Tag-Based Scope Validation
 

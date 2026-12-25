@@ -1,11 +1,14 @@
 #!/usr/bin/env node
 import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { join } from 'node:path';
 
 import { createCliTokenAuthorization } from '../../../build/core/context/cliTokenProof.js';
 import { TemplateContextCapabilityStore } from '../../../build/core/context/templateContextTrust.js';
+import { RuntimeIdentityService } from '../../../build/core/runtime/runtimeIdentityService.js';
+import { ADMIN_SESSION_COOKIE_NAME, AdminIdentityService } from '../../../build/domains/admin/adminIdentityService.js';
 import { officialClientScenarioFamily } from './officialClientScenarioCatalog.mjs';
 
 const [fixture, builtEntryPath, statusDirectory, upstreamEndpoint] = process.argv.slice(2);
@@ -216,6 +219,7 @@ async function main() {
     { encoding: 'utf8', mode: 0o600 },
   );
 
+  const operator = family === 'auth' ? { username: 'operator', password: randomUUID() } : undefined;
   const createGateway = () =>
     spawn(
       process.execPath,
@@ -251,12 +255,17 @@ async function main() {
       },
     );
 
-  let gateway = createGateway();
+  let gateway;
   try {
+    if (operator) {
+      const runtimeScopeId = new RuntimeIdentityService({ storageDir: runtimeScope }).getRuntimeScopeId();
+      await new AdminIdentityService({ storageDir: runtimeScope, runtimeScopeId }).bootstrapFirstAdmin(operator);
+    }
+    gateway = createGateway();
     await waitForGatewayReady(gateway, origin);
     const credential = ownsRequestStateGrant ? await provisionOwnedGatewayCredential(origin, runtimeScope) : undefined;
     if (family === 'auth') {
-      const authResult = await completeOwnedOAuth(origin, ownedIssuer, credential);
+      const authResult = await completeOwnedOAuth(origin, ownedIssuer, operator);
       if (!authResult) {
         const expectedRejection = context.ownedOAuthReject === true;
         await recordStatus(expectedRejection ? 'attempted' : 'gateway-rejected', 'owned-oauth-rejected');
@@ -267,7 +276,7 @@ async function main() {
     let result = await runFixture(`${origin}/mcp`, home, credential);
     if (family === 'auth' && scenario === 'auth/scope-step-up' && result.kind === 'gateway-rejected') {
       // Complete the pending challenge only. The failed Tool is never replayed.
-      if (await completeOwnedOAuth(origin, ownedIssuer, credential)) result = { kind: 'attempted', exitCode: 0 };
+      if (await completeOwnedOAuth(origin, ownedIssuer, operator)) result = { kind: 'attempted', exitCode: 0 };
     }
     if (family === 'auth' && scenario === 'auth/authorization-server-migration' && result.kind === 'gateway-rejected') {
       // The scenario owner explicitly supplies both authorities. Simulate an
@@ -284,13 +293,13 @@ async function main() {
       );
       gateway = createGateway();
       await waitForGatewayReady(gateway, origin);
-      const nextCredential = await provisionOwnedGatewayCredential(origin, runtimeScope);
-      if (await completeOwnedOAuth(origin, nextIssuer, nextCredential)) result = { kind: 'attempted', exitCode: 0 };
+      await provisionOwnedGatewayCredential(origin, runtimeScope);
+      if (await completeOwnedOAuth(origin, nextIssuer, operator)) result = { kind: 'attempted', exitCode: 0 };
     }
     await recordStatus(result.kind);
     process.exitCode = result.exitCode;
   } finally {
-    await stopChild(gateway);
+    if (gateway) await stopChild(gateway);
     await rm(scratch, { recursive: true, force: true });
   }
 }
@@ -308,15 +317,42 @@ function ownedLoopbackUrl(value) {
   return url;
 }
 
-async function completeOwnedOAuth(origin, issuer, credential) {
-  const fetchBounded = (url, headers) => fetch(url, { redirect: 'manual', signal: AbortSignal.timeout(5000), headers });
-  const started = await fetchBounded(`${origin}/oauth/authorize/official_conformance`, {
-    Authorization: `Bearer ${credential.token}`,
+async function loginOperator(origin, operator) {
+  const response = await fetch(`${origin}/admin/api/session/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(operator),
+    redirect: 'manual',
+    signal: AbortSignal.timeout(5000),
+  });
+  try {
+    if (response.status !== 200) throw new Error('OPERATOR_LOGIN_REJECTED');
+    const { csrfToken } = await response.json();
+    const cookie = response.headers
+      .getSetCookie()
+      .find((value) => value.startsWith(`${ADMIN_SESSION_COOKIE_NAME}=`))
+      ?.split(';')[0];
+    if (!cookie || !csrfToken) throw new Error('OPERATOR_SESSION_MISSING');
+    return { Cookie: cookie, 'X-CSRF-Token': csrfToken };
+  } finally {
+    if (!response.bodyUsed) await response.body?.cancel();
+  }
+}
+
+async function completeOwnedOAuth(origin, issuer, operator) {
+  const fetchBounded = (url) => fetch(url, { redirect: 'manual', signal: AbortSignal.timeout(5000) });
+  const session = await loginOperator(origin, operator);
+  const started = await fetch(`${origin}/admin/api/oauth/official_conformance/authorize`, {
+    method: 'POST',
+    headers: { ...session, 'Idempotency-Key': randomUUID() },
+    redirect: 'manual',
+    signal: AbortSignal.timeout(5000),
   });
   let authorization;
   try {
-    if (started.status !== 302) return false;
-    authorization = ownedLoopbackUrl(started.headers.get('location'));
+    if (started.status === 502) return false;
+    if (started.status !== 200) throw new Error('OPERATOR_ACTION_REJECTED');
+    authorization = ownedLoopbackUrl((await started.json()).result.redirectUrl);
     const owned = ownedLoopbackUrl(issuer);
     if (
       authorization.origin !== owned.origin ||
@@ -325,7 +361,7 @@ async function completeOwnedOAuth(origin, issuer, credential) {
       throw new Error('UNOWNED_OAUTH_DESTINATION');
     }
   } finally {
-    await started.body?.cancel();
+    if (!started.bodyUsed) await started.body?.cancel();
   }
   const approval = await fetchBounded(authorization);
   let callback;
