@@ -218,6 +218,8 @@ test('fresh maintenance metadata cannot be pushed behind the branch or npm chann
   );
   for (const [branch, npm, status] of [
     ['0.40.4', '0.40.4', 0],
+    // A failed pre-publication gate may leave the same untagged version on the source branch.
+    ['0.40.5', '0.40.4', 0],
     ['0.40.6', '0.40.4', 1],
     ['0.40.4', '0.40.10', 1],
     ['0.40.4', '0.41.0', 1],

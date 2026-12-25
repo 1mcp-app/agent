@@ -95,11 +95,12 @@ jobs:
         run: node scripts/release-recovery.cjs candidate
 
   ci:
-    needs: candidate
+    needs: [validate, candidate]
     if: ${{ !cancelled() && needs.candidate.result == 'success' && inputs.recovery_run_id == '' }}
     uses: ./.github/workflows/test-and-validate.yml
     with:
       checkout_ref: ${{ needs.candidate.outputs.release_sha }}
+      release_ref: ${{ needs.validate.outputs.release_ref }}
       release_gate: true
     permissions:
       contents: read

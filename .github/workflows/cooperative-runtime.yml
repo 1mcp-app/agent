@@ -13,6 +13,10 @@ on:
   workflow_dispatch:
   workflow_call:
     inputs:
+      release_ref:
+        description: Validated release source for candidate-specific lifecycle checks.
+        required: false
+        type: string
       checkout_ref:
         required: true
         type: string
@@ -68,9 +72,30 @@ jobs:
         if: matrix.runtime != 'SEA'
         run: pnpm test:unit src/sdk/legacy/client/runtime/releasedSdkLifecycle.test.ts src/application/projectLifecycle.test.ts src/core/server/clientInstancePool.lifecycle.test.ts src/core/server/clientInstancePool.test.ts
 
-      - name: Verify Windows Admin recovery preserves file permissions
+      - name: Verify Windows Admin identity and password recovery where supported
         if: runner.os == 'Windows' && matrix.runtime == 'Node'
-        run: pnpm test:unit src/commands/admin/resetPassword.windows.test.ts
+        shell: bash
+        env:
+          RELEASE_REF: ${{ inputs.release_ref }}
+        run: |
+          set -euo pipefail
+          suite=src/commands/admin/resetPassword.windows.test.ts
+          # The 0.40 line predates reset-password. Keep a required Windows Admin check on that line.
+          if [[ "$RELEASE_REF" == release-0.40 && ! -e "$suite" && ! -e src/commands/admin/resetPassword.ts ]]; then
+            node <<'NODE'
+          const fs = require('node:fs');
+          const { version } = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+          if (!/^0\.40\.\d+$/.test(version)) throw new Error('Expected a stable 0.40 candidate');
+          for (const file of ['src/commands/admin/index.ts', 'src/domains/admin/adminIdentityService.ts']) {
+            if (/reset-password|resetPassword/i.test(fs.readFileSync(file, 'utf8'))) {
+              throw new Error('Password recovery requires its Windows permission tests');
+            }
+          }
+          NODE
+            suite=src/domains/admin/adminIdentityService.test.ts
+          fi
+          test -f "$suite"
+          pnpm test:unit "$suite"
 
       - name: Verify cooperative lifecycle with Node
         if: matrix.runtime != 'SEA'

@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -8,6 +8,8 @@ import { runInNewContext } from 'node:vm';
 import { createRequire } from 'node:module';
 import { describe, expect, it } from 'vitest';
 import { parse } from 'yaml';
+
+import { createTestProcessEnvironment } from '../../scripts/test-process-environment.mjs';
 
 const workflow = parse(fs.readFileSync('.github/workflows/release-pipeline.yml', 'utf8'));
 function jobRuns(
@@ -172,11 +174,12 @@ describe('release-pipeline workflow', () => {
 
   it('checks the final version SHA with the existing full quality and native-security workflows', () => {
     expect(workflow.jobs['update-version'].needs).toBe('validate');
-    expect(workflow.jobs.ci.needs).toBe('candidate');
+    expect(workflow.jobs.ci.needs).toEqual(['validate', 'candidate']);
     expect(workflow.jobs.candidate.steps[0].with.ref).toBe('${{ github.sha }}');
     expect(workflow.jobs.candidate.steps[0].with['fetch-depth']).toBe(0);
     expect(workflow.jobs.candidate.steps[1].env.RELEASE_REF).toBe('${{ needs.validate.outputs.release_ref }}');
     expect(workflow.jobs.ci.with).toEqual({
+      release_ref: '${{ needs.validate.outputs.release_ref }}',
       checkout_ref: '${{ needs.candidate.outputs.release_sha }}',
       release_gate: true,
     });
@@ -184,6 +187,54 @@ describe('release-pipeline workflow', () => {
     for (const job of ['package', 'binaries', 'docker'])
       expect(workflow.jobs[job].needs).toEqual(['validate', 'candidate']);
   });
+  it('uses the Admin identity suite only for a 0.40 release without password recovery', () => {
+    const ci = parse(fs.readFileSync('.github/workflows/test-and-validate.yml', 'utf8'));
+    const lifecycle = parse(fs.readFileSync('.github/workflows/cooperative-runtime.yml', 'utf8'));
+    const step = lifecycle.jobs['lifecycle-tests'].steps.find((entry: { name?: string }) =>
+      entry.name?.startsWith('Verify Windows Admin'),
+    );
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'windows-admin-release-'));
+    const recovery = 'src/commands/admin/resetPassword.windows.test.ts';
+    const identity = 'src/domains/admin/adminIdentityService.test.ts';
+    const write = (file: string, content = '') => {
+      fs.mkdirSync(path.dirname(path.join(cwd, file)), { recursive: true });
+      fs.writeFileSync(path.join(cwd, file), content);
+    };
+    const run = (releaseRef: string, version = '0.40.5', exit = 0) => {
+      write('package.json', JSON.stringify({ version }));
+      return spawnSync('bash', ['-e', '-c', `pnpm() { echo "$*"; return ${exit}; }\n${step.run}`], {
+        cwd,
+        encoding: 'utf8',
+        env: createTestProcessEnvironment({ RELEASE_REF: releaseRef }),
+      });
+    };
+    try {
+      expect(run('release-0.40').status).not.toBe(0);
+      write(identity);
+      write('src/commands/admin/index.ts');
+      write('src/domains/admin/adminIdentityService.ts');
+      expect(run('release-0.40').stdout.trim()).toBe(`test:unit ${identity}`);
+      expect(run('release-0.40', '0.40.5', 7).status).toBe(7);
+      for (const ref of ['main', '', 'release-0.41']) expect(run(ref).status).not.toBe(0);
+      expect(run('release-0.40', '0.41.1').status).not.toBe(0);
+      write('src/commands/admin/index.ts', 'reset-password');
+      expect(run('release-0.40').status).not.toBe(0);
+      write('src/commands/admin/index.ts');
+      write('src/domains/admin/adminIdentityService.ts', 'resetPasswordForRecovery');
+      expect(run('release-0.40').status).not.toBe(0);
+      write('src/domains/admin/adminIdentityService.ts');
+      write('src/commands/admin/resetPassword.ts');
+      expect(run('release-0.40').status).not.toBe(0);
+      write(recovery);
+      for (const ref of ['main', 'release-0.40']) expect(run(ref).stdout.trim()).toBe(`test:unit ${recovery}`);
+      expect(step.if).toBe("runner.os == 'Windows' && matrix.runtime == 'Node'");
+      expect(step.env.RELEASE_REF).toBe('${{ inputs.release_ref }}');
+      expect(ci.jobs['release-lifecycle'].with.release_ref).toBe('${{ inputs.release_ref }}');
+    } finally {
+      fs.rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
   it('requires all artifact jobs or explicit owner recovery before publication', () => {
     expect(workflow.jobs.release.needs).toEqual([
       'validate',
