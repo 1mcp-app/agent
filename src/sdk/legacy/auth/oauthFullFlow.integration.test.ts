@@ -1,5 +1,6 @@
 import { toNodeHandler } from '@modelcontextprotocol/node';
 import { createMcpHandler, McpServer } from '@modelcontextprotocol/server';
+import { createOAuthAdmin } from '@test/unit-utils/adminOAuth.js';
 
 import { createHash, randomBytes } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -12,6 +13,7 @@ import { SDKOAuthServerProvider } from '@src/auth/sdkOAuthServerProvider.js';
 import { ClientManager } from '@src/core/client/clientManager.js';
 import { AgentConfigManager } from '@src/core/server/agentConfig.js';
 import { ClientStatus } from '@src/core/types/index.js';
+import { ADMIN_SESSION_COOKIE_NAME, AdminIdentityService } from '@src/domains/admin/adminIdentityService.js';
 import type { LegacyRequestId } from '@src/sdk/contracts/index.js';
 import { getLegacyClient, getLegacyTransport } from '@src/sdk/legacy/client/runtime/legacyOutboundConnection.js';
 import { createOAuthRoutes } from '@src/transport/http/routes/oauthRoutes.js';
@@ -226,11 +228,47 @@ it('completes pinned-modern OAuth through production callback and reconnect befo
     expect(resourceRequests.some((request) => request.authorization === undefined)).toBe(true);
     expect(tokenRequests).toHaveLength(0);
 
-    const start = await fetch(`${callbackBase}/oauth/authorize/upstream`, { redirect: 'manual' });
-    expect(start.status).toBe(302);
-    const authorizationUrl = new URL(start.headers.get('location')!);
+    let now = Date.now();
+    const scope = { runtimeScopeId: 'oauth-full-flow-runtime', storageDir: directory };
+    const admin = new AdminIdentityService({ ...scope, sessionTtlMs: 60_000, now: () => new Date(now) });
+    const { routes, session } = await createOAuthAdmin(flow, admin, { ...scope, externalUrl: callbackBase });
+    callbackApp.use('/admin', routes);
+    const headers = {
+      Cookie: `${ADMIN_SESSION_COOKIE_NAME}=${session.sessionToken}`,
+      'X-CSRF-Token': session.csrfToken,
+    };
+    const operatorAction = (action: 'authorize' | 'restart', credentials: Record<string, string>) =>
+      fetch(`${callbackBase}/admin/api/oauth/upstream/${action}`, {
+        method: 'POST',
+        headers: { ...credentials, 'Idempotency-Key': randomBytes(16).toString('hex') },
+        redirect: 'manual',
+      });
+
+    const start = await operatorAction('authorize', headers);
+    expect(start.status).toBe(200);
+    const first = new URL((await start.json()).result.redirectUrl);
+    expect(first.origin).toBe(issuerUrl);
+    const restart = await operatorAction('restart', headers);
+    expect(restart.status).toBe(200);
+    const authorizationUrl = new URL((await restart.json()).result.redirectUrl);
+    expect(authorizationUrl.searchParams.get('state')).not.toBe(first.searchParams.get('state'));
     expect(authorizationUrl.origin).toBe(issuerUrl);
     expect(authorizationUrl.searchParams.get('code_challenge_method')).toBe('S256');
+    const legacy = await fetch(`${callbackBase}/oauth/authorize/upstream`, { headers, redirect: 'manual' });
+    expect(legacy.headers.get('location')).toBe('/admin/oauth');
+    const retired = await fetch(`${callbackBase}/oauth/restart/upstream`, {
+      method: 'POST',
+      headers,
+      redirect: 'manual',
+    });
+    expect(retired.status).toBe(410);
+    expect(retired.headers.has('location')).toBe(false);
+    for (const action of ['authorize', 'restart'] as const) {
+      expect((await operatorAction(action, {})).status).toBe(401);
+      expect((await operatorAction(action, { Cookie: headers.Cookie })).status).toBe(403);
+      expect((await operatorAction(action, { ...headers, 'X-CSRF-Token': 'invalid' })).status).toBe(403);
+    }
+    expect(manager.getClient('upstream').authorizationUrl).toBe(authorizationUrl.href);
     const approval = await fetch(authorizationUrl, { redirect: 'manual' });
     expect(approval.status).toBe(302);
     const callback = new URL(approval.headers.get('location')!);
@@ -262,6 +300,12 @@ it('completes pinned-modern OAuth through production callback and reconnect befo
     expect(connected.oauthStartTime).toBeUndefined();
     expect(connected.capabilities).toHaveProperty('tools');
     expect(connected.adapter.protocol).toMatchObject({ era: 'modern', revision: '2026-07-28' });
+
+    now += 60_001;
+    for (const action of ['authorize', 'restart'] as const) {
+      expect((await operatorAction(action, headers)).status).toBe(401);
+    }
+    expect(manager.getClient('upstream').status).toBe(ClientStatus.Connected);
 
     await expect(
       connected.adapter.request({ id: 'list' as LegacyRequestId, method: 'tools/list' }),
