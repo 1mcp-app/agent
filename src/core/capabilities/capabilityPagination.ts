@@ -178,6 +178,7 @@ interface CapabilityPaginationCursor {
 interface RuntimePaginationState {
   nonce: string;
   generation: Record<CapabilityKind, number>;
+  catalogEpoch: number;
   signature: Partial<Record<CapabilityKind, string>>;
 }
 
@@ -192,6 +193,7 @@ interface CapabilityNotificationState {
   connections: Set<OutboundConnections>;
   forwarders: Map<object, (notification: CapabilityNotification) => Promise<void>>;
   pumping: boolean;
+  generation: Record<CapabilityKind, number>;
 }
 
 const runtimeStates = new WeakMap<OutboundConnections, RuntimePaginationState>();
@@ -237,6 +239,7 @@ function getRuntimeState(connections: OutboundConnections): RuntimePaginationSta
   if (!state) {
     state = {
       nonce: randomUUID(),
+      catalogEpoch: 1,
       generation: { tools: 1, resources: 1, resourceTemplates: 1, prompts: 1 },
       signature: {},
     };
@@ -251,11 +254,23 @@ export function getCapabilityPaginationGeneration(connections: OutboundConnectio
   return `${state.nonce}:${state.generation[kind]}`;
 }
 
+/** Backend notification/preparation epoch, independent of pagination projection signatures. */
+export function getCapabilitySourceGeneration(connections: OutboundConnections): string {
+  const state = getRuntimeState(connections);
+  return `${state.nonce}:${state.catalogEpoch}`;
+}
+
 /** Invalidate outstanding cursors for one capability collection. */
 export function advanceCapabilityPaginationGeneration(connections: OutboundConnections, kind: CapabilityKind): void {
   const state = getRuntimeState(connections);
   state.generation[kind] += 1;
+  state.catalogEpoch += 1;
   pruneCursorStore(state);
+}
+
+/** The selected provider's notification revision, independent of aggregate maps. */
+export function getCapabilityProviderGeneration(connection: OutboundConnection, kind: CapabilityKind): number {
+  return notificationStates.get(connection.adapter)?.generation[kind] ?? 0;
 }
 
 /** Register generation invalidation for a provider created after inbound setup. */
@@ -268,7 +283,12 @@ export function registerCapabilityPaginationNotifications(
 ): void {
   let state = notificationStates.get(connection.adapter);
   if (!state) {
-    state = { connections: new Set(), forwarders: new Map(), pumping: false };
+    state = {
+      connections: new Set(),
+      forwarders: new Map(),
+      pumping: false,
+      generation: { tools: 1, resources: 1, resourceTemplates: 1, prompts: 1 },
+    };
     notificationStates.set(connection.adapter, state);
     const observedState = state;
     const adapter = connection.adapter;
@@ -276,6 +296,8 @@ export function registerCapabilityPaginationNotifications(
       if (connection.adapter === adapter) clearConfiguredToolSnapshot(connection);
       // All maps already observing this exact provider lose catalog coverage at
       // once, before notification owner teardown can invoke external callbacks.
+      for (const kind of ['tools', 'resources', 'resourceTemplates', 'prompts'] as const)
+        observedState.generation[kind]++;
       for (const connections of observedState.connections) {
         for (const kind of ['tools', 'resources', 'resourceTemplates', 'prompts'] as const)
           advanceCapabilityPaginationGeneration(connections, kind);
@@ -315,14 +337,18 @@ async function pumpCapabilityNotifications(
     if (event.type !== 'notification') continue;
 
     if (event.notification.method === 'notifications/tools/list_changed') {
+      state.generation.tools++;
       clearConfiguredToolSnapshot(connection);
       for (const connections of state.connections) advanceCapabilityPaginationGeneration(connections, 'tools');
     } else if (event.notification.method === 'notifications/resources/list_changed') {
+      state.generation.resources++;
+      state.generation.resourceTemplates++;
       for (const connections of state.connections) {
         advanceCapabilityPaginationGeneration(connections, 'resources');
         advanceCapabilityPaginationGeneration(connections, 'resourceTemplates');
       }
     } else if (event.notification.method === 'notifications/prompts/list_changed') {
+      state.generation.prompts++;
       for (const connections of state.connections) advanceCapabilityPaginationGeneration(connections, 'prompts');
     } else {
       continue;
@@ -368,6 +394,7 @@ export async function notifyBackendCapabilityChanges(
         notificationMethod = 'notifications/resources/list_changed';
     }
     if (kind === 'tools') clearConfiguredToolSnapshot(connection);
+    state.generation[kind]++;
     for (const connections of state.connections) advanceCapabilityPaginationGeneration(connections, kind);
     const notification: CapabilityNotification = { method: notificationMethod };
     await Promise.all(Array.from(state.forwarders.values(), (handler) => handler(notification)));
@@ -379,6 +406,7 @@ export async function invalidatePreparedToolProvider(connection: OutboundConnect
   clearConfiguredToolSnapshot(connection);
   const state = notificationStates.get(connection.adapter);
   if (!state) return;
+  state.generation.tools++;
   for (const connections of state.connections) advanceCapabilityPaginationGeneration(connections, 'tools');
   // Internal provenance must not enter a spread/serialized notification envelope.
   const notification: CapabilityNotification = { method: 'notifications/tools/list_changed' };

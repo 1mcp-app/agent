@@ -1,7 +1,11 @@
 import { createMockOutboundConnection } from '@test/unit-utils/MockFactories.js';
 
+import { notifyBackendCapabilityChanges } from '@src/core/capabilities/capabilityPagination.js';
 import { bindResourceRouteOwner, createResourceRouteOwner } from '@src/core/capabilities/capabilityVisibility.js';
-import { acquireRuntimeCapabilityCatalog } from '@src/core/capabilities/runtimeCapabilityCatalog.js';
+import {
+  acquireRuntimeCapabilityCatalog,
+  evictRuntimeCapabilityCatalogSession,
+} from '@src/core/capabilities/runtimeCapabilityCatalog.js';
 import { resolveCapabilityVisibility } from '@src/core/protocol/requestHandlerUtils.js';
 import { assertInteractionRoute } from '@src/gateway/interactions/interactionRoute.js';
 import type { LegacySdkEvent } from '@src/sdk/contracts/index.js';
@@ -9,6 +13,7 @@ import type { AuthInfo } from '@src/transport/http/middlewares/scopeAuthMiddlewa
 
 import {
   createModernInteractionBinding,
+  isModernInteractionBindingCurrent,
   watchModernInteractionBinding,
   withModernInteractionBinding,
 } from './modernInteractionBinding.js';
@@ -185,9 +190,10 @@ describe('modern interaction route binding', () => {
   });
 
   it('invalidates changed schemas, replaced providers, grants, and capabilities', async () => {
-    const { bind, tools, connections } = fixture();
+    const { bind, tools, connections, connection } = fixture();
     const first = await bind();
     tools[0].description = 'changed';
+    await notifyBackendCapabilityChanges(connection, ['tools/list']);
     expect((await bind())?.generation).not.toBe(first?.generation);
     expect((await bind({ ...auth, token: 'different-grant' }))?.principal).not.toBe(first?.principal);
     expect((await bind(auth, {}))?.request).not.toBe(first?.request);
@@ -201,6 +207,104 @@ describe('modern interaction route binding', () => {
     );
     expect((await bind())?.generation).not.toBe(first?.generation);
   });
+
+  it('returns retryable unavailability after one read-only retry under permanent churn', async () => {
+    const { bind, connection, tools } = fixture();
+    vi.mocked(connection.adapter.request).mockImplementation(async () => {
+      await notifyBackendCapabilityChanges(connection, ['tools/list']);
+      return { tools };
+    });
+    await expect(bind()).rejects.toMatchObject({
+      code: -32000,
+      message: 'schema_evaluation_unavailable',
+      data: { 'app.1mcp/failure': { kind: 'protocol', code: 'schema_evaluation_unavailable' } },
+    });
+    expect(connection.adapter.request).toHaveBeenCalledTimes(2);
+    expect(vi.mocked(connection.adapter.request).mock.calls.every(([request]) => request.method === 'tools/list')).toBe(
+      true,
+    );
+  });
+
+  it('keeps a selected provider binding current across sibling churn and unrelated collection changes', async () => {
+    const { bind, connection, connections } = fixture();
+    const other = createMockOutboundConnection({
+      name: 'other',
+      capabilities: { tools: {} },
+      adapter: { request: vi.fn(async () => ({ tools: [] })) },
+    });
+    connections.set('other', other);
+    const binding = (await bind())!;
+    await notifyBackendCapabilityChanges(other, ['tools/list']);
+    expect(isModernInteractionBindingCurrent(binding)).toBe(true);
+    connections.delete('other');
+    expect(isModernInteractionBindingCurrent(binding)).toBe(true);
+    await notifyBackendCapabilityChanges(connection, ['prompts/list']);
+    expect(isModernInteractionBindingCurrent(binding)).toBe(true);
+    await withModernInteractionBinding(binding, async () => {
+      expect(() => assertInteractionRoute(connection.adapter, 'tools/call', { name: 'echo' })).not.toThrow();
+    });
+    await notifyBackendCapabilityChanges(connection, ['tools/list']);
+    expect(isModernInteractionBindingCurrent(binding)).toBe(false);
+  });
+
+  it('preserves catalog scope eviction in the provider-scoped binding fence', async () => {
+    const { connection } = fixture();
+    const connections = new Map([['server:proxy-a', connection]]);
+    const binding = (await createModernInteractionBinding(
+      { getClients: () => connections },
+      { logicalTemplateSessionId: 'proxy-a', logicalTemplateBindingId: 'context-a' },
+      'tools/call',
+      { name: 'server_1mcp_echo', arguments: {} },
+      auth,
+      {},
+    ))!;
+    expect(isModernInteractionBindingCurrent(binding)).toBe(true);
+    evictRuntimeCapabilityCatalogSession(connections, 'proxy-a');
+    expect(isModernInteractionBindingCurrent(binding)).toBe(false);
+  });
+
+  it.each(['unchanged', 'outside-grant'] as const)(
+    'retries only read-only acquisition after sibling churn, selection=%s',
+    async (selection) => {
+      const { connection, connections, manager } = fixture();
+      let notifyOnce = false;
+      const other = createMockOutboundConnection({ name: 'other', tags: ['test'], capabilities: { tools: {} } });
+      vi.mocked(other.adapter.request).mockImplementation(async () => {
+        if (notifyOnce) {
+          notifyOnce = false;
+          if (selection === 'outside-grant') connection.tags = ['outside'];
+          await notifyBackendCapabilityChanges(other, ['tools/list']);
+        }
+        return { tools: [] };
+      });
+      connections.set('other', other);
+      const bind = () =>
+        createModernInteractionBinding(
+          manager,
+          { tags: ['test'], tagFilterMode: 'simple-or' },
+          'tools/call',
+          { name: 'server_1mcp_echo', arguments: {} },
+          auth,
+          {},
+        );
+      const initial = (await bind())!;
+      await notifyBackendCapabilityChanges(other, ['tools/list']);
+      notifyOnce = true;
+      const reauthorized = await bind();
+      if (selection === 'unchanged') {
+        expect(reauthorized).toEqual(initial);
+        expect(isModernInteractionBindingCurrent(initial)).toBe(true);
+      } else {
+        expect(reauthorized).toBeUndefined();
+        expect(isModernInteractionBindingCurrent(initial)).toBe(false);
+      }
+      expect(other.adapter.request).toHaveBeenCalledTimes(3);
+      for (const provider of [connection, other])
+        expect(
+          vi.mocked(provider.adapter.request).mock.calls.every(([request]) => request.method === 'tools/list'),
+        ).toBe(true);
+    },
+  );
 
   it('does not lend an interaction owner to anonymous or hidden calls', async () => {
     const { manager } = fixture();

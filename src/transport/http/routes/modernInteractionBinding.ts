@@ -7,7 +7,10 @@ import {
   unregisterCapabilityPaginationForwarder,
 } from '@src/core/capabilities/capabilityPagination.js';
 import { type ResourceRouteOwner } from '@src/core/capabilities/capabilityVisibility.js';
-import { acquireRuntimeCapabilityCatalog } from '@src/core/capabilities/runtimeCapabilityCatalog.js';
+import {
+  acquireRuntimeCapabilityCatalog,
+  RuntimeCatalogBackendChangedError,
+} from '@src/core/capabilities/runtimeCapabilityCatalog.js';
 import { resolveCapabilityVisibility } from '@src/core/protocol/requestHandlerUtils.js';
 import { resolveResourceRoute } from '@src/core/protocol/resourceTemplateRouting.js';
 import type { ServerManager } from '@src/core/server/serverManager.js';
@@ -17,6 +20,8 @@ import { toImmutableJsonValue } from '@src/gateway/contracts/immutableJson.js';
 import type { InteractionBinding } from '@src/gateway/interactions/interactionOwner.js';
 import { withInteractionRoute } from '@src/gateway/interactions/interactionRoute.js';
 import type { AuthInfo } from '@src/transport/http/middlewares/scopeAuthMiddleware.js';
+
+import { modernCatalogUnavailableError } from './modernCatalogErrors.js';
 
 const identities = new WeakMap<object, string>();
 const sourceEpochs = new WeakMap<OutboundConnection, OutboundConnections>();
@@ -95,24 +100,39 @@ export async function createModernInteractionBinding(
   >;
   const publicIdentity = record[kind === 'resources' ? 'uri' : 'name'];
   if (typeof publicIdentity !== 'string') return undefined;
-  const connections = manager.getClients();
-  let visibility = resolveCapabilityVisibility(
-    connections,
-    config,
-    config.bindingId ?? config.logicalTemplateSessionId,
-    kind,
-  );
-  if (kind === 'resources') {
-    visibility = { ...visibility, resourceOwner };
-  }
-  const serverConfigs = getConfiguredServerTargets();
-  const snapshot = await acquireRuntimeCapabilityCatalog(
-    connections,
-    visibility,
-    kind === 'resources' ? { signal } : { serverConfigs, signal },
-  );
-  const selected =
-    kind === 'resources' ? resolveResourceRoute(snapshot, publicIdentity) : snapshot.resolve(kind, publicIdentity);
+  const { snapshot, selected } = await (async () => {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        const connections = manager.getClients();
+        let visibility = resolveCapabilityVisibility(
+          connections,
+          config,
+          config.bindingId ?? config.logicalTemplateSessionId,
+          kind,
+        );
+        if (kind === 'resources') {
+          visibility = { ...visibility, resourceOwner };
+        }
+        const serverConfigs = getConfiguredServerTargets();
+
+        const snapshot = await acquireRuntimeCapabilityCatalog(
+          connections,
+          visibility,
+          kind === 'resources' ? { signal, reuse: true } : { serverConfigs, signal, reuse: true },
+        );
+        const selected =
+          kind === 'resources'
+            ? resolveResourceRoute(snapshot, publicIdentity)
+            : snapshot.resolve(kind, publicIdentity);
+        return { snapshot, selected };
+      } catch (error) {
+        if (!(error instanceof RuntimeCatalogBackendChangedError)) throw error;
+        if (attempt === 1 || signal?.aborted) throw modernCatalogUnavailableError();
+        // Only read-only capture/selection is retried; no tools/call is replayed.
+        // The next attempt resolves current candidates and configuration again.
+      }
+    }
+  })();
   if (!selected?.connection) return undefined;
   const { entry, connection } = selected;
   let epochConnections = sourceEpochs.get(connection);
@@ -168,7 +188,7 @@ export async function createModernInteractionBinding(
           ? selected.upstreamIdentity
           : entry.route.upstreamIdentity,
       isCurrent: () =>
-        snapshot.isCurrent() &&
+        snapshot.isProviderCurrent(entry.route.connectionKey, kind) &&
         manager.getClients().get(entry.route.connectionKey) === connection &&
         connection.adapter === adapter &&
         generation() === binding.generation,

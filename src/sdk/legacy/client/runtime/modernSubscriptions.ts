@@ -2,6 +2,10 @@ import type { Client } from '@modelcontextprotocol/client';
 
 import { BackendSleepAdapter, unwrapBackendSleepAdapter } from '@src/core/server/backendSleepAdapter.js';
 import type { OutboundConnection } from '@src/core/types/client.js';
+import {
+  reportCatalogCoverageRestored,
+  reportCatalogSubscriptionCoverage,
+} from '@src/sdk/contracts/catalogCoverageInvalidation.js';
 import { OneMcpProtocolError } from '@src/sdk/contracts/index.js';
 
 import type { AuthProviderTransport } from './legacyTransport.js';
@@ -135,6 +139,15 @@ export function applyModernCatalogCoverage(
     declinedChanges.set(declined, unwrapBackendSleepAdapter(adapter));
     capabilities[kind] = declined;
   }
+  const catalogKinds = ['tools', 'resources', 'prompts'] as const;
+  const covered = catalogKinds.some((kind) => honored[`${kind}ListChanged`] === true);
+  const fullyCovered = catalogKinds.every((kind) => {
+    const capability = capabilities[kind];
+    if (!capability || typeof capability !== 'object' || Array.isArray(capability)) return true;
+    if (capability.listChanged !== true) return true;
+    return requested[`${kind}ListChanged`] === true && honored[`${kind}ListChanged`] === true;
+  });
+  if (covered && fullyCovered) reportCatalogCoverageRestored(unwrapBackendSleepAdapter(adapter));
   connection.capabilities = capabilities;
   return restored;
 }
@@ -208,6 +221,12 @@ export async function openModernSubscription(
       throw new OneMcpProtocolError(-32603, 'Subscription ended during setup');
     }
     void handle.closed.then(finish, finish);
+    const catalogKinds = ['tools', 'resources', 'prompts'] as const;
+    if (catalogKinds.some((kind) => filter[`${kind}ListChanged`] === true))
+      reportCatalogSubscriptionCoverage(
+        connection instanceof BackendSleepAdapter ? connection.current : connection,
+        catalogKinds.filter((kind) => handle!.honoredFilter[`${kind}ListChanged`] === true),
+      );
     entry.filter = handle.honoredFilter;
     entry.ready = true;
     for (const note of entry.pending.splice(0)) {

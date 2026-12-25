@@ -73,6 +73,8 @@ interface PaginationCursor {
  * const readTools = registry.listTools({ pattern: '*read*' });
  * ```
  */
+const snapshotRegistries = new WeakMap<object, ToolRegistry>();
+
 export class ToolRegistry {
   private tools: ToolMetadata[] = [];
 
@@ -161,13 +163,17 @@ export class ToolRegistry {
   public static fromCapabilitySnapshot(
     snapshot: Pick<RuntimeCapabilitySnapshot, 'generation' | 'connections' | 'isCurrent' | 'capabilityMeta'>,
   ): ToolRegistry {
-    return ToolRegistry.fromGeneration(
+    const existing = snapshotRegistries.get(snapshot.generation);
+    if (existing) return existing;
+    const registry = ToolRegistry.fromGeneration(
       snapshot.generation,
       new Map(Array.from(snapshot.connections, ([key, connection]) => [key, connection.tags ?? []])),
       snapshot.connections,
       snapshot.isCurrent,
       snapshot.capabilityMeta?.tools,
     );
+    snapshotRegistries.set(snapshot.generation, registry);
+    return registry;
   }
 
   public getConnections(): ReadonlyMap<string, OutboundConnection> | undefined {

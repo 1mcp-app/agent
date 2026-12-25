@@ -1,3 +1,4 @@
+import { applicationConfigSchema } from '@src/core/types/transport.js';
 import { withGlobalOptions } from '@src/globalOptions.js';
 import { runProductCommand } from '@src/productTelemetry/commandScope.js';
 
@@ -77,6 +78,12 @@ export const serverOptions = {
     describe: 'Inbound HTTP protocol eras (dual or legacy-only); independent of upstream protocolVersion',
     type: 'string' as const,
     choices: ['dual', 'legacy-only'] as const,
+  },
+  'catalog-max-age-ms': {
+    describe:
+      'Maximum catalog age without reliable notifications, milliseconds (0–3600000; env: ONE_MCP_CATALOG_MAX_AGE_MS)',
+    type: 'number' as const,
+    coerce: (value: number) => applicationConfigSchema.shape.catalogMaxAgeMs.parse(value),
   },
   'http-body-limit': {
     describe: 'Max HTTP request body size, bytes or a size string like 100kb/25mb (env: ONE_MCP_HTTP_BODY_LIMIT)',
@@ -392,6 +399,7 @@ export function setupServeCommand(yargs: Argv): Argv {
             'async-batch-notifications',
             'async-batch-delay',
             'async-notify-on-snapshot',
+            'catalog-max-age-ms',
             'enable-lazy-loading',
             'lazy-cache-max-entries',
             'lazy-preload',

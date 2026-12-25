@@ -7,7 +7,10 @@ import {
   unregisterCapabilityPaginationConnections,
 } from '@src/core/capabilities/capabilityPagination.js';
 import { InternalCapabilitiesProvider } from '@src/core/capabilities/internalCapabilitiesProvider.js';
-import { acquireRuntimeCapabilityCatalog } from '@src/core/capabilities/runtimeCapabilityCatalog.js';
+import {
+  acquireRuntimeCapabilityCatalog,
+  RuntimeCatalogBackendChangedError,
+} from '@src/core/capabilities/runtimeCapabilityCatalog.js';
 import { FilteringService } from '@src/core/filtering/filteringService.js';
 import { filterConnectionsForSession, resolveCapabilityVisibility } from '@src/core/protocol/requestHandlerUtils.js';
 import type { ServerManager } from '@src/core/server/serverManager.js';
@@ -15,6 +18,8 @@ import type { InboundConnectionConfig } from '@src/core/types/index.js';
 import { withInteractionRoute } from '@src/gateway/interactions/interactionRoute.js';
 import type { JsonValue } from '@src/sdk/contracts/index.js';
 import { createMcpParamHeaders, scanMcpParamDeclarations } from '@src/sdk/contracts/mcpParamHeaders.js';
+
+import { modernCatalogUnavailableError } from './modernCatalogErrors.js';
 
 /**
  * This registry only projects already-admitted schemas for the SDK's header lookup.
@@ -80,21 +85,29 @@ export async function resolveModernToolHeaderRegistry(
     const acquisitionVisibility = toolListContinuation
       ? { ...visibility, serverCandidates: new Map<string, string>() }
       : visibility;
-    const snapshot = await acquireRuntimeCapabilityCatalog(connections, acquisitionVisibility, {
-      serverConfigs,
-      signal,
-      internalTools: lazy
-        ? internalTools.filter((tool) => !['tool_list', 'tool_schema', 'tool_invoke'].includes(tool.name))
-        : internalTools,
-      unprefixedTools: metaTools,
-    });
-    const selected = snapshot.resolve('tools', name);
-    const definition = snapshot.getToolDefinition(name);
+    const { selected, definition, unavailable } = await (async () => {
+      try {
+        const snapshot = await acquireRuntimeCapabilityCatalog(connections, acquisitionVisibility, {
+          serverConfigs,
+          signal,
+          reuse: name !== 'tool_list',
+          internalTools: lazy
+            ? internalTools.filter((tool) => !['tool_list', 'tool_schema', 'tool_invoke'].includes(tool.name))
+            : internalTools,
+          unprefixedTools: metaTools,
+        });
+        return { selected: snapshot.resolve('tools', name), definition: snapshot.getToolDefinition(name) };
+      } catch (error) {
+        if (error instanceof RuntimeCatalogBackendChangedError) return { unavailable: true };
+        throw error;
+      }
+    })();
     if (!selected || !definition)
       return {
         headerTool: undefined,
         close: () => {},
         async run<T>(_operation: () => Promise<T>, _additionalFence: () => boolean = () => true): Promise<T> {
+          if (unavailable) throw modernCatalogUnavailableError();
           // An unobserved definition cannot authorize a later, freshly discovered
           // external provider whose declarations were never checked by the SDK.
           throw new ProtocolError(-32602, 'Tool definition is unavailable');

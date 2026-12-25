@@ -110,6 +110,7 @@ async function fixture() {
     beforeListing: (hook: () => Promise<void>) => {
       beforeListing = hook;
     },
+    invalidateTools: () => pagination.notifyBackendCapabilityChanges(connection, ['tools/list']),
     listReads: () => listReads,
     executions: () => executions,
     listenerState: () => ({ port, listening: listener.listening, requestPorts: [...requestPorts], listenerCloses }),
@@ -201,6 +202,7 @@ describe('modern live tool-header admission through a real provider', () => {
       expect(peer.executions()).toBe(1);
       // Response bytes can arrive before the route finishes SDK/registry close.
       await vi.waitFor(() => expect(unregistered).toHaveBeenCalledWith(registered.mock.calls[successObserverIndex][0]));
+      await peer.invalidateTools();
       const readsBeforePressure = peer.listReads();
       registered.mockClear();
       unregistered.mockClear();
@@ -208,17 +210,19 @@ describe('modern live tool-header admission through a real provider', () => {
       // Missing the provider-declared header must reject after acquisition. These
       // calls retain all admission observers while the real tools/list is held.
       pending.push(...Array.from({ length: 256 }, () => peer.post().then((response) => response)));
-      await vi.waitFor(() => expect(peer.listReads() - readsBeforePressure).toBe(256), { timeout: 5000 });
+      await vi.waitFor(() => expect(registered).toHaveBeenCalledTimes(258), { timeout: 5000 });
+      expect(peer.listReads() - readsBeforePressure).toBe(1);
       expectOwnedListener(peer, 258);
       const observed = new Set(registered.mock.calls.map(([map]) => map));
-      expect(observed.size).toBe(256);
+      // Each HTTP exchange owns its observer. The shared snapshot and backend inventory own one each.
+      expect(observed.size).toBe(258);
       let excess: request.Response | undefined;
       pending.push(peer.post().then((response) => (excess = response)));
-      await vi.waitFor(() => expect(excess !== undefined || peer.listReads() - readsBeforePressure > 256).toBe(true), {
+      await vi.waitFor(() => expect(excess !== undefined || peer.listReads() - readsBeforePressure > 1).toBe(true), {
         timeout: 5000,
       });
-      expect(peer.listReads() - readsBeforePressure).toBe(256);
-      expect(registered).toHaveBeenCalledTimes(256);
+      expect(peer.listReads() - readsBeforePressure).toBe(1);
+      expect(registered).toHaveBeenCalledTimes(258);
       expect(excess?.status).toBe(200);
       expect(excess?.body.error).toMatchObject({
         code: -32000,
@@ -230,12 +234,15 @@ describe('modern live tool-header admission through a real provider', () => {
       const malformed = await peer.post().set('Mcp-Method', 'tools/list');
       expect(malformed.status).toBe(400);
       expect(malformed.body.error.code).toBe(-32020);
-      expect(registered).toHaveBeenCalledTimes(256);
+      expect(registered).toHaveBeenCalledTimes(258);
 
       gate.release();
       const rejected = (await Promise.all(pending)).slice(0, 256);
       expect(rejected.every((response) => response.status === 400 && response.body.error.code === -32020)).toBe(true);
-      for (const map of observed) expect(unregistered).toHaveBeenCalledWith(map);
+      await vi.waitFor(() => {
+        const released = new Set(unregistered.mock.calls.map(([map]) => map));
+        expect([...observed].filter((map) => released.has(map)).length).toBeGreaterThanOrEqual(256);
+      });
       expect(peer.executions()).toBe(1);
       const recoveryObserverIndex = registered.mock.calls.length;
       const recovered = await peer.post().set('Mcp-Param-Region', 'west');
@@ -265,14 +272,17 @@ describe('modern live tool-header admission through a real provider', () => {
     const settled = Promise.allSettled(requests.map((pending) => pending.then((response) => response)));
     let recovered: Promise<request.Response> | undefined;
     try {
-      await vi.waitFor(() => expect(peer.listReads()).toBe(256), { timeout: 5000 });
+      await vi.waitFor(() => expect(registered).toHaveBeenCalledTimes(258), { timeout: 5000 });
+      expect(peer.listReads()).toBe(1);
       expectOwnedListener(peer, 256);
       const observed = new Set(registered.mock.calls.map(([map]) => map));
-      expect(observed.size).toBe(256);
+      // Each HTTP exchange owns its observer. The shared snapshot and backend inventory own one each.
+      expect(observed.size).toBe(258);
       for (const pending of requests) pending.abort();
       await settled;
       await vi.waitFor(() => {
-        for (const map of observed) expect(unregistered).toHaveBeenCalledWith(map);
+        const released = new Set(unregistered.mock.calls.map(([map]) => map));
+        expect([...observed].filter((map) => released.has(map)).length).toBeGreaterThanOrEqual(256);
       });
       expect(peer.executions()).toBe(0);
       const recoveryObserverIndex = registered.mock.calls.length;
@@ -280,7 +290,7 @@ describe('modern live tool-header admission through a real provider', () => {
         .post()
         .set('Mcp-Param-Region', 'west')
         .then((response) => response);
-      await vi.waitFor(() => expect(peer.listReads()).toBe(257));
+      await vi.waitFor(() => expect(peer.listReads()).toBe(2));
       gate.release();
       const response = await recovered;
       expect(response.body.result.content).toEqual([{ type: 'text', text: 'actual-admitted-peer' }]);
