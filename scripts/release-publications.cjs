@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
 const { setTimeout: delay } = require('node:timers/promises');
-const { validateReleaseInputs } = require('./validate-release-inputs.cjs');
+const { isMaintenanceTag, validateReleaseInputs } = require('./validate-release-inputs.cjs');
 const { candidate, currentCandidate, checksum, loadArtifacts } = require('./release-artifacts.cjs');
 function run(command, args) {
   return execFileSync(command, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
@@ -94,7 +94,7 @@ async function npmTagsReadback(timeoutMs = 30000) {
   return tags;
 }
 function checkMaintenanceChannel(identity, tags) {
-  if (!identity.channel.startsWith('maintenance-')) return;
+  if (!isMaintenanceTag(identity.channel)) return;
   const current = tags[identity.channel];
   if (current === undefined) return;
   checkPatch(identity.version, current, 'npm maintenance channel');
@@ -112,7 +112,7 @@ function checkPatch(version, current, source) {
 async function checkMaintenanceMetadata() {
   const { RELEASE_REF: targetRef, VERSION: version } = process.env;
   const policy = validateReleaseInputs({ targetRef, version, tagExists: () => false });
-  if (!policy.npmTag.startsWith('maintenance-')) throw new Error('Expected a stable maintenance release');
+  if (!isMaintenanceTag(policy.npmTag)) throw new Error('Expected a stable maintenance release');
   // The working tree already contains the proposed version. HEAD still identifies the original branch tip.
   const branchVersion = JSON.parse(run('git', ['show', 'HEAD:package.json'])).version;
   validateReleaseInputs({ targetRef, version: branchVersion, tagExists: () => false });
@@ -329,7 +329,7 @@ async function main(command, options = {}) {
         }
       }
       minorAliases.forEach(readAlias);
-      const needsChannelCheck = npmDecision === 'publish-missing' || identity.channel.startsWith('maintenance-');
+      const needsChannelCheck = npmDecision === 'publish-missing' || isMaintenanceTag(identity.channel);
       const priorNpmTags = needsChannelCheck ? await readTags() : {};
       checkMaintenanceChannel(identity, priorNpmTags);
       if (npmDecision === 'publish-missing') {

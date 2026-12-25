@@ -20,7 +20,7 @@ on:
         required: true
         type: string
       npm_tag:
-        description: npm dist-tag to publish (latest, next or maintenance-MAJOR.MINOR).
+        description: npm dist-tag to publish (latest, next or vMAJOR-MINOR).
         required: true
         type: string
       is_prerelease:

@@ -24,16 +24,17 @@ describe('finalizeReleaseNotes', () => {
       ].join('\n'),
       versionTag: 'v0.40.5',
       previousTag: 'v0.40.4',
-      npmTag: 'maintenance-0.40',
+      npmTag: 'v0-40',
       releaseRef: 'release-0.40',
     };
     const notes = finalizeReleaseNotes(input);
-    expect(notes).toContain('npm install -g @1mcp/agent@maintenance-0.40');
+    expect(notes).toContain('npm install -g @1mcp/agent@v0-40');
     expect(notes).toContain('docker pull ghcr.io/1mcp-app/agent:v0.40\n');
     expect(notes).toContain('docker pull ghcr.io/1mcp-app/agent:v0.40-lite');
     expect(notes).not.toMatch(/latest|:lite/);
     expect(() => finalizeReleaseNotes({ ...input, npmTag: 'latest' })).toThrow(/npm_tag/);
-    expect(() => finalizeReleaseNotes({ ...input, npmTag: 'maintenance-0.41' })).toThrow(/npm_tag/);
+    expect(() => finalizeReleaseNotes({ ...input, npmTag: 'v0.40' })).toThrow(/npm_tag/);
+    expect(() => finalizeReleaseNotes({ ...input, npmTag: 'v0-41' })).toThrow(/npm_tag/);
   });
 
   it.each(['main', 'release-0.40'])(

@@ -5,6 +5,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { parse } = require('yaml');
+const { validRange } = require('semver');
 
 const script = path.resolve('scripts/release-recovery.cjs');
 
@@ -190,7 +191,9 @@ test('stable maintenance dispatch selects only the matching minor line', (t) => 
   assert.equal(result.status, 0, result.stderr);
   assert.equal(outputs.release_ref, 'release-0.40');
   assert.equal(outputs.is_prerelease, 'false');
-  assert.equal(outputs.npm_tag, 'maintenance-0.40');
+  assert.equal(outputs.npm_tag, 'v0-40');
+  assert.equal(validRange(outputs.npm_tag), null);
+  assert.notEqual(validRange(outputs.docker_raw_tag), null);
   assert.equal(outputs.docker_raw_tag, 'v0.40');
 });
 
@@ -210,7 +213,7 @@ test('fresh maintenance metadata cannot be pushed behind the branch or npm chann
       if (command !== 'git' || args.join(' ') !== 'show HEAD:package.json') throw new Error('Unexpected command');
       return JSON.stringify({version: process.env.BRANCH_VERSION});
     };
-    global.fetch = async () => Response.json({'dist-tags': {'maintenance-0.40': process.env.NPM_VERSION}});
+    global.fetch = async () => Response.json({'dist-tags': {'v0-40': process.env.NPM_VERSION}});
   `,
   );
   for (const [branch, npm, status] of [

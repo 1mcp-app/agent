@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { createHash } = require('node:crypto');
 const { execFileSync } = require('node:child_process');
-const { validateReleaseInputs } = require('./validate-release-inputs.cjs');
+const { isMaintenanceTag, validateReleaseInputs } = require('./validate-release-inputs.cjs');
 
 function candidate({ sha, actualSha, version, actualVersion, npmTag, releaseRef }) {
   if (!/^[0-9a-f]{40}$/.test(sha) || sha !== actualSha) throw new Error('Candidate SHA mismatch');
@@ -49,7 +49,7 @@ function loadArtifacts(directory, expected) {
     });
     if (record.channel !== identity.channel) throw new Error('Artifact channel mismatch');
     // Older latest/next manifests predate source binding. Their run summary still supplies the trusted ref.
-    if (record.releaseRef !== undefined || identity.channel.startsWith('maintenance-')) {
+    if (record.releaseRef !== undefined || isMaintenanceTag(identity.channel)) {
       if (record.releaseRef !== identity.releaseRef) throw new Error('Artifact source mismatch');
     }
     if (record.smoke !== 'passed') throw new Error('Untested artifact');

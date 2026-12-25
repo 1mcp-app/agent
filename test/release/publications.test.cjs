@@ -10,7 +10,7 @@ const { summarize } = require('../../scripts/release-summary.cjs');
 const sha = 'a'.repeat(40);
 const stable = { sha, releaseRef: 'main', version: '1.2.3', channel: 'latest', versionTag: 'v1.2.3' };
 const beta = { sha, releaseRef: 'main', version: '1.2.3-beta.1', channel: 'next', versionTag: 'v1.2.3-beta.1' };
-const maintenance = { ...stable, releaseRef: 'release-1.2', channel: 'maintenance-1.2' };
+const maintenance = { ...stable, releaseRef: 'release-1.2', channel: 'v1-2' };
 function fixture(t, identity = stable, existing = false) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'release-fixture-'));
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
@@ -775,13 +775,13 @@ test('maintenance publishes and recovers only the line aliases, keeping the defa
         assert.ok(args.includes('--latest=false'));
         assert.ok(!args.includes('--prerelease'));
       }
-      if (command === 'npm' && args[0] === 'dist-tag') assert.equal(args.at(-1), 'maintenance-1.2');
+      if (command === 'npm' && args[0] === 'dist-tag') assert.equal(args.at(-1), 'v1-2');
       return execute(command, args);
     };
     await main('versions', f.options);
     await main('promote', f.options);
     const state = JSON.parse(fs.readFileSync(f.options.statePath));
-    assert.equal(state.aliases.npm.tag, 'maintenance-1.2');
+    assert.equal(state.aliases.npm.tag, 'v1-2');
     assert.deepEqual(Object.keys(state.aliases).sort(), ['npm', 'oci-v1.2', 'oci-v1.2-lite']);
     assert.ok(!f.writes.includes('alias:github'));
   }

@@ -64,6 +64,10 @@ function parseVersion(version) {
   return { major: coreParts[0], minor: coreParts[1], prerelease };
 }
 
+function isMaintenanceTag(tag) {
+  return /^v(0|[1-9]\d*)-(0|[1-9]\d*)$/.test(tag);
+}
+
 function resolveNpmTag(releaseChannel) {
   if (!releaseChannel) {
     return 'latest';
@@ -112,7 +116,7 @@ function validateReleaseInputs({ targetRef, version, tagExists = defaultTagExist
     targetRef,
     expectedReleaseBranch,
     isPrerelease,
-    npmTag: maintenance ? `maintenance-${major}.${minor}` : resolveNpmTag(releaseChannel),
+    npmTag: maintenance ? `v${major}-${minor}` : resolveNpmTag(releaseChannel),
     dockerRawTag: releaseChannel ?? (maintenance ? `v${major}.${minor}` : 'latest'),
   };
 }
@@ -160,4 +164,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { validateReleaseInputs };
+module.exports = { isMaintenanceTag, validateReleaseInputs };

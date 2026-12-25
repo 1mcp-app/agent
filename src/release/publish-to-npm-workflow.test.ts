@@ -38,7 +38,7 @@ describe('publish-to-npm workflow', () => {
   });
   it.each([
     ['main', '1.2.3-canary.1', 'next'],
-    ['release-0.40', '0.40.5', 'maintenance-0.40'],
+    ['release-0.40', '0.40.5', 'v0-40'],
   ])('validates %s using only the dispatch policy', (releaseRef, version, channel) => {
     const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'trusted-publication-'));
     try {
