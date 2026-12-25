@@ -8,7 +8,7 @@ import { NextFunction, Response } from 'express';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { createMcpAvailabilityMiddleware, McpRequest } from './mcpAvailabilityMiddleware.js';
-import { getValidatedTags } from './scopeAuthMiddleware.js';
+import { getRequestTagGrant, getValidatedTags } from './scopeAuthMiddleware.js';
 
 // Mock dependencies
 vi.mock('@src/logger/logger.js', () => ({
@@ -216,9 +216,10 @@ describe('McpAvailabilityMiddleware - Tag Filtering', () => {
   });
 
   it('should allow new sessions when one backend has failed but others are still loading', () => {
-    // Startup race: when one backend has already reached a terminal Failed state but
-    // others are still in Loading/Pending, hasPartialAvailability must be true so the
-    // session can proceed rather than returning 503 to every new connection.
+    // Startup race: 1 backend has already reached Failed while 4 others are still in
+    // Loading/Pending.  hasPartialAvailability must be true so the session proceeds
+    // instead of receiving a premature 503.  This fixture uses 5 backends; the
+    // single-backend scenario reported in #798 (total:1, failed:1) is a separate case.
     const serverStates = new Map<string, ServerLoadingInfo>([
       ['figma', { name: 'figma', state: LoadingState.Failed, retryCount: 3 }],
       ['server1', { name: 'server1', state: LoadingState.Loading, retryCount: 0 }],
@@ -259,9 +260,10 @@ describe('McpAvailabilityMiddleware - Tag Filtering', () => {
   });
 
   it('should return 503 when the granted scope includes only the failed backend', () => {
-    // Grant boundary: even with allowPartialAvailability: true, a scope that resolves
-    // to only a single failed backend must still produce 503.  The loading-server
-    // inclusion must not bleed through to servers outside the caller's grant.
+    // Grant boundary: a token grant that covers only the failed backend must still
+    // produce 503 even with allowPartialAvailability: true.  The loading-server
+    // inclusion must not bleed into servers outside the caller's grant.
+    // This exercises the getRequestTagGrant path (lines 101-106 of the middleware).
     const serverStates = new Map<string, ServerLoadingInfo>([
       ['figma', { name: 'figma', state: LoadingState.Failed, retryCount: 3 }],
       ['server1', { name: 'server1', state: LoadingState.Loading, retryCount: 0 }],
@@ -277,20 +279,21 @@ describe('McpAvailabilityMiddleware - Tag Filtering', () => {
       (name: string) => serverStates.get(name) || undefined,
     );
     vi.mocked(mockConfigManager!.getTransportConfig).mockReturnValue(transportConfig);
-    // Tag filter restricts the request to only the figma backend (which has already failed).
-    vi.mocked(getValidatedTags).mockReturnValue(['figma-only']);
+    // Grant limits the caller to the figma-only scope; no requested tags on the request.
+    vi.mocked(getRequestTagGrant).mockReturnValueOnce(['figma-only']);
+    vi.mocked(getValidatedTags).mockReturnValue([]);
 
     const middleware = createMcpAvailabilityMiddleware(mockLoadingManager as McpLoadingManager, {
       allowPartialAvailability: true,
     });
     middleware(req as McpRequest, res as Response, next);
 
-    // 503 must be returned because the in-scope backend has failed and no in-scope
-    // backend is loading or available.
+    // 503 must be returned: the only in-grant backend has failed; no in-grant backend
+    // is loading or available.
     expect(res.status).toHaveBeenCalledWith(503);
     expect(next).not.toHaveBeenCalled();
 
-    // Verify the response payload reflects exactly one scoped, failed backend.
+    // The response payload must reflect exactly one scoped, failed backend.
     const jsonCall = vi.mocked(res.json).mock.calls[0]?.[0] as {
       details?: { total: number; failed: number };
     };
