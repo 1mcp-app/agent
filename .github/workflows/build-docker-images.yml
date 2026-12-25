@@ -50,25 +50,21 @@ jobs:
             platform_name: amd64
             runner: ubuntu-latest
             suffix: -lite
-            raw_tag: lite
           - target: extended
             platform: linux/amd64
             platform_name: amd64
             runner: ubuntu-latest
             suffix: ''
-            raw_tag: latest
           - target: basic
             platform: linux/arm64
             platform_name: arm64
             runner: ubuntu-24.04-arm
             suffix: -lite
-            raw_tag: lite
           - target: extended
             platform: linux/arm64
             platform_name: arm64
             runner: ubuntu-24.04-arm
             suffix: ''
-            raw_tag: latest
 
     steps:
       - name: Validate release ref
@@ -100,10 +96,6 @@ jobs:
             echo "::error::Release version and tag do not match: $VERSION / $VERSION_TAG"
             exit 1
           fi
-          if [[ "$DOCKER_RAW_TAG" != "latest" && ! "$DOCKER_RAW_TAG" =~ ^[A-Za-z][0-9A-Za-z-]*$ ]]; then
-            echo "::error::Invalid Docker raw tag: $DOCKER_RAW_TAG"
-            exit 1
-          fi
           if [[ -n "$PRERELEASE_CHANNEL" && "$IS_PRERELEASE" != "true" ]]; then
             echo "::error::Prerelease tags must set is_prerelease=true"
             exit 1
@@ -112,12 +104,14 @@ jobs:
             echo "::error::Stable release tags must set is_prerelease=false"
             exit 1
           fi
-          if [[ -n "$PRERELEASE_CHANNEL" && "$DOCKER_RAW_TAG" != "$PRERELEASE_CHANNEL" ]]; then
-            echo "::error::Prerelease builds must use docker_raw_tag=$PRERELEASE_CHANNEL"
-            exit 1
+          expected_tag=latest
+          if [[ -n "$PRERELEASE_CHANNEL" ]]; then
+            expected_tag="$PRERELEASE_CHANNEL"
+          elif [[ "$RELEASE_REF" != main ]]; then
+            expected_tag="v${VERSION%.*}"
           fi
-          if [[ -z "$PRERELEASE_CHANNEL" && "$DOCKER_RAW_TAG" != "latest" ]]; then
-            echo "::error::Stable builds must use docker_raw_tag=latest"
+          if [[ "$DOCKER_RAW_TAG" != "$expected_tag" ]]; then
+            echo "::error::Expected Docker alias $expected_tag"
             exit 1
           fi
 
@@ -155,6 +149,7 @@ jobs:
 
       - name: Check candidate source and version
         env:
+          RELEASE_REF: ${{ inputs.release_ref }}
           RELEASE_SHA: ${{ inputs.release_sha }}
           VERSION: ${{ inputs.version }}
         run: node .release-policy/scripts/release-artifacts.cjs candidate
@@ -197,6 +192,7 @@ jobs:
 
       - name: Export tested Docker identity
         env:
+          RELEASE_REF: ${{ inputs.release_ref }}
           RELEASE_SHA: ${{ inputs.release_sha }}
           VERSION: ${{ inputs.version }}
           BUILD_DIGEST: ${{ steps.build.outputs.digest }}

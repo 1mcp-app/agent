@@ -99,10 +99,18 @@ jobs:
 
       - name: Commit and push changes
         env:
+          WORKFLOW_SHA: ${{ github.sha }}
           RELEASE_REF: ${{ inputs.release_ref }}
           VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
+
+          # Check the original branch metadata and current npm line with the trusted dispatch policy.
+          if [[ "$RELEASE_REF" != main && "$VERSION" != *-* ]]; then
+            policy=$(mktemp -d)
+            git archive "$WORKFLOW_SHA" scripts | tar -x -C "$policy"
+            node "$policy"/scripts/release-publications.cjs check-metadata
+          fi
 
           # Add all updated files
           git add package.json src/constants/mcp.ts CHANGELOG.md

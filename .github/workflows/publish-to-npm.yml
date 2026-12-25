@@ -20,7 +20,7 @@ on:
         required: true
         type: string
       npm_tag:
-        description: npm dist-tag to publish (latest or next).
+        description: npm dist-tag to publish (latest, next or vMAJOR-MINOR).
         required: true
         type: string
       is_prerelease:
@@ -74,6 +74,7 @@ jobs:
         run: npm install --global npm@11.21.0
       - name: Validate retained candidate
         env:
+          RELEASE_REF: ${{ inputs.release_ref }}
           RELEASE_SHA: ${{ inputs.release_sha }}
           VERSION: ${{ inputs.version }}
           NPM_TAG: ${{ inputs.npm_tag }}
@@ -125,6 +126,7 @@ jobs:
       - name: Finalize release changelog
         id: release-notes
         env:
+          RELEASE_REF: ${{ inputs.release_ref }}
           GIT_CLIFF_OUTPUT: ${{ steps.git-cliff.outputs.changelog }}
           VERSION_TAG: ${{ inputs.version_tag }}
           PREVIOUS_TAG: ${{ steps.release-notes-range.outputs.previous_tag }}
@@ -211,6 +213,7 @@ jobs:
       - uses: docker/setup-buildx-action@v4
       - name: Reverify versioned identities then promote channel aliases without rebuilding
         env:
+          RELEASE_REF: ${{ inputs.release_ref }}
           RELEASE_SHA: ${{ inputs.release_sha }}
           VERSION: ${{ inputs.version }}
           NPM_TAG: ${{ inputs.npm_tag }}

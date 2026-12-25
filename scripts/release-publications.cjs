@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
 const { setTimeout: delay } = require('node:timers/promises');
+const { isMaintenanceTag, validateReleaseInputs } = require('./validate-release-inputs.cjs');
 const { candidate, currentCandidate, checksum, loadArtifacts } = require('./release-artifacts.cjs');
 function run(command, args) {
   return execFileSync(command, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
@@ -92,6 +93,32 @@ async function npmTagsReadback(timeoutMs = 30000) {
     throw new Error('npm tag readback ambiguous: malformed registry metadata');
   return tags;
 }
+function checkMaintenanceChannel(identity, tags) {
+  if (!isMaintenanceTag(identity.channel)) return;
+  const current = tags[identity.channel];
+  if (current === undefined) return;
+  checkPatch(identity.version, current, 'npm maintenance channel');
+}
+function checkPatch(version, current, source) {
+  const [major, minor, patch] = version.split('.');
+  const match = typeof current === 'string' && /^(\d+)\.(\d+)\.(0|[1-9]\d*)$/.exec(current);
+  if (!match || match[1] !== major || match[2] !== minor) {
+    throw new Error(`Unexpected ${source} version; stop for maintainer reconciliation`);
+  }
+  if (BigInt(match[3]) > BigInt(patch)) {
+    throw new Error(`Newer patch already owns the ${source}`);
+  }
+}
+async function checkMaintenanceMetadata() {
+  const { RELEASE_REF: targetRef, VERSION: version } = process.env;
+  const policy = validateReleaseInputs({ targetRef, version, tagExists: () => false });
+  if (!isMaintenanceTag(policy.npmTag)) throw new Error('Expected a stable maintenance release');
+  // The working tree already contains the proposed version. HEAD still identifies the original branch tip.
+  const branchVersion = JSON.parse(run('git', ['show', 'HEAD:package.json'])).version;
+  validateReleaseInputs({ targetRef, version: branchVersion, tagExists: () => false });
+  checkPatch(version, branchVersion.split('-')[0], 'maintenance branch');
+  checkMaintenanceChannel({ version, channel: policy.npmTag }, await npmTagsReadback());
+}
 async function waitForNpmAlias(readTags, identity, previous, wait) {
   await pollNpmReadback(
     readTags,
@@ -128,6 +155,7 @@ function aliasNames(identity, target) {
     return target === 'extended' ? [identity.version.slice(identity.version.indexOf('-') + 1).split('.')[0]] : [];
   const [major, minor] = identity.version.split('.');
   const suffix = target === 'basic' ? '-lite' : '';
+  if (identity.releaseRef !== 'main') return [`v${major}.${minor}${suffix}`];
   return [target === 'basic' ? 'lite' : 'latest', `v${major}${suffix}`, `v${major}.${minor}${suffix}`];
 }
 function publicationDecision(observed, recovery) {
@@ -147,10 +175,22 @@ async function main(command, options = {}) {
   const readGithub = options.ghApi || ghApi;
   const repository = options.repository || process.env.GITHUB_REPOSITORY;
   const image = `ghcr.io/${repository.toLowerCase()}`;
+  const [major, minor] = identity.version.split('.');
+  const minorAliases = identity.version.includes('-') ? [] : [`v${major}.${minor}`, `v${major}.${minor}-lite`];
+  function readAlias(alias) {
+    const manifest = readOci(`${image}:${alias}`);
+    if (manifest !== null && minorAliases.includes(alias)) {
+      checkPatch(identity.version, manifest.annotations?.['org.opencontainers.image.version'], `OCI alias ${alias}`);
+    }
+    return manifest;
+  }
   const recovery = options.recovery ?? process.env.RECOVERY === 'true';
   const state = fs.existsSync(statePath)
     ? JSON.parse(fs.readFileSync(statePath, 'utf8'))
     : { ...identity, publications: {}, aliases: {}, recovery, status: 'in-progress' };
+  for (const key of ['sha', 'version', 'releaseRef', 'channel']) {
+    if (state[key] !== identity[key]) throw new Error(`Publication state mismatch: ${key}`);
+  }
   state.phase = command;
   const save = () => fs.writeFileSync(statePath, JSON.stringify(state, null, 2) + '\n');
   const mark = (section, name, value) => {
@@ -288,8 +328,11 @@ async function main(command, options = {}) {
           }
         }
       }
+      minorAliases.forEach(readAlias);
+      const needsChannelCheck = npmDecision === 'publish-missing' || isMaintenanceTag(identity.channel);
+      const priorNpmTags = needsChannelCheck ? await readTags() : {};
+      checkMaintenanceChannel(identity, priorNpmTags);
       if (npmDecision === 'publish-missing') {
-        const priorNpmTags = await readTags();
         // Publishing moves the public channel immediately, even if a later registry fails.
         mark('aliases', 'npm', { status: 'attempting', tag: identity.channel, version: identity.version });
         mark('publications', 'npm', { status: 'attempting' });
@@ -366,7 +409,9 @@ async function main(command, options = {}) {
     else if (command === 'promote') {
       // Re-query every versioned identity immediately before aliases, including recovery.
       await verifyVersions();
+      minorAliases.forEach(readAlias);
       const priorNpmTags = await readTags();
+      checkMaintenanceChannel(identity, priorNpmTags);
       if (priorNpmTags[identity.channel] !== identity.version) {
         mark('aliases', 'npm', { status: 'attempting', tag: identity.channel });
         execute('npm', ['dist-tag', 'add', `@1mcp/agent@${identity.version}`, identity.channel]);
@@ -376,7 +421,7 @@ async function main(command, options = {}) {
       for (const target of ['basic', 'extended']) {
         const digest = state.publications[`oci-${target}`].digest;
         for (const alias of aliasNames(identity, target)) {
-          const priorAlias = readOci(`${image}:${alias}`);
+          const priorAlias = readAlias(alias);
           const priorDigest = priorAlias
             ? execute('docker', [
                 'buildx',
@@ -403,7 +448,7 @@ async function main(command, options = {}) {
           mark('aliases', `oci-${alias}`, { status: 'verified', digest });
         }
       }
-      if (!identity.version.includes('-')) {
+      if (identity.channel === 'latest') {
         if (readGithub(`${endpoint}/releases/latest`)?.tag_name !== identity.versionTag) {
           mark('aliases', 'github-latest', { status: 'attempting' });
           execute('gh', ['release', 'edit', identity.versionTag, '--repo', repository, '--latest']);
@@ -423,9 +468,12 @@ async function main(command, options = {}) {
     throw error;
   }
 }
-if (require.main === module)
-  main(process.argv[2]).catch((error) => {
+if (require.main === module) {
+  const command = process.argv[2];
+  const operation = command === 'check-metadata' ? checkMaintenanceMetadata() : main(command);
+  operation.catch((error) => {
     console.error(error.message);
     process.exitCode = 1;
   });
+}
 module.exports = { dockerReadback, main, verifyNpm, verifyOci, aliasNames, publicationDecision };

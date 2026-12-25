@@ -137,6 +137,7 @@ jobs:
           cache-deps: 'false'
       - name: Build, pack, install and smoke retained npm archive
         env:
+          RELEASE_REF: ${{ needs.validate.outputs.release_ref }}
           RELEASE_SHA: ${{ needs.candidate.outputs.release_sha }}
           VERSION: ${{ needs.validate.outputs.version }}
           ARTIFACT_KIND: npm
@@ -319,7 +320,7 @@ jobs:
           const summary = require('./release-summary.json');
           require('./scripts/release-checks.cjs').validateReleaseChecks(summary.gates, process.env.RELEASE_SHA);
           const records = require('./scripts/release-artifacts.cjs').loadArtifacts('summary-evidence', {
-            sha: process.env.RELEASE_SHA, version: summary.version, npmTag: summary.channel,
+            sha: process.env.RELEASE_SHA, version: summary.version, npmTag: summary.channel, releaseRef: summary.releaseRef,
           });
           if (summary.publicationPhase !== 'promote' || summary.publicationStatus !== 'success') {
             throw new Error('Missing successful promotion evidence, retaining Actions artifacts');
@@ -344,7 +345,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ needs.candidate.outputs.release_sha }}
+          ref: ${{ github.sha }}
           persist-credentials: false
       - uses: actions/download-artifact@v8
         with:

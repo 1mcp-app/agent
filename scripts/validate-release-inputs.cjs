@@ -64,6 +64,10 @@ function parseVersion(version) {
   return { major: coreParts[0], minor: coreParts[1], prerelease };
 }
 
+function isMaintenanceTag(tag) {
+  return /^v(0|[1-9]\d*)-(0|[1-9]\d*)$/.test(tag);
+}
+
 function resolveNpmTag(releaseChannel) {
   if (!releaseChannel) {
     return 'latest';
@@ -100,6 +104,7 @@ function validateReleaseInputs({ targetRef, version, tagExists = defaultTagExist
     throw new Error(`${releaseType} release ${version} must run from main or ${expectedReleaseBranch}.`);
   }
 
+  const maintenance = !isPrerelease && targetRef === expectedReleaseBranch;
   const versionTag = `v${version}`;
   if (tagExists(versionTag)) {
     throw new Error(`Release tag ${versionTag} already exists.`);
@@ -111,8 +116,8 @@ function validateReleaseInputs({ targetRef, version, tagExists = defaultTagExist
     targetRef,
     expectedReleaseBranch,
     isPrerelease,
-    npmTag: resolveNpmTag(releaseChannel),
-    dockerRawTag: isPrerelease ? releaseChannel : 'latest',
+    npmTag: maintenance ? `v${major}-${minor}` : resolveNpmTag(releaseChannel),
+    dockerRawTag: releaseChannel ?? (maintenance ? `v${major}.${minor}` : 'latest'),
   };
 }
 
@@ -159,4 +164,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { validateReleaseInputs };
+module.exports = { isMaintenanceTag, validateReleaseInputs };

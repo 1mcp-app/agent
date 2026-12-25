@@ -4,14 +4,14 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { createHash } = require('node:crypto');
 const { execFileSync } = require('node:child_process');
-const { validateReleaseInputs } = require('./validate-release-inputs.cjs');
+const { isMaintenanceTag, validateReleaseInputs } = require('./validate-release-inputs.cjs');
 
-function candidate({ sha, actualSha, version, actualVersion, npmTag }) {
+function candidate({ sha, actualSha, version, actualVersion, npmTag, releaseRef }) {
   if (!/^[0-9a-f]{40}$/.test(sha) || sha !== actualSha) throw new Error('Candidate SHA mismatch');
   if (version !== actualVersion) throw new Error('Candidate version mismatch');
-  const policy = validateReleaseInputs({ targetRef: 'main', version, tagExists: () => false });
-  if (npmTag && policy.npmTag !== npmTag) throw new Error('Candidate channel mismatch');
-  return { sha, version, channel: policy.npmTag, versionTag: policy.versionTag };
+  const policy = validateReleaseInputs({ targetRef: releaseRef, version, tagExists: () => false });
+  if (npmTag !== undefined && policy.npmTag !== npmTag) throw new Error('Candidate channel mismatch');
+  return { sha, version, releaseRef, channel: policy.npmTag, versionTag: policy.versionTag };
 }
 function checksum(file, algorithm = 'sha256') {
   return createHash(algorithm)
@@ -41,7 +41,17 @@ function loadArtifacts(directory, expected) {
   const manifests = filesIn(directory).filter((file) => manifestNames.has(path.basename(file)));
   const records = manifests.map((file) => {
     const record = JSON.parse(fs.readFileSync(file, 'utf8'));
-    candidate({ ...expected, actualSha: record.sha, actualVersion: record.version, npmTag: record.channel });
+    const identity = candidate({
+      ...expected,
+      actualSha: record.sha,
+      actualVersion: record.version,
+      npmTag: expected.channel ?? expected.npmTag,
+    });
+    if (record.channel !== identity.channel) throw new Error('Artifact channel mismatch');
+    // Older latest/next manifests predate source binding. Their run summary still supplies the trusted ref.
+    if (record.releaseRef !== undefined || isMaintenanceTag(identity.channel)) {
+      if (record.releaseRef !== identity.releaseRef) throw new Error('Artifact source mismatch');
+    }
     if (record.smoke !== 'passed') throw new Error('Untested artifact');
     for (const artifact of record.files || []) {
       const artifactPath = path.join(path.dirname(file), artifact.name);
@@ -85,6 +95,7 @@ function currentCandidate() {
     actualSha: execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(),
     actualVersion: JSON.parse(fs.readFileSync('package.json', 'utf8')).version,
     npmTag: process.env.NPM_TAG,
+    releaseRef: process.env.RELEASE_REF,
   });
 }
 if (require.main === module) {

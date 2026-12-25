@@ -37,7 +37,7 @@ function verifyRecoveryRun(run, summary, repository, runId) {
     throw new Error('Recovery run was dispatched from an unapproved branch');
   if (summary.channel !== policy.npmTag)
     throw new Error(
-      'Recovery candidate channel mismatch; historical channels outside latest/next require maintainer reconciliation without rewriting retained artifacts',
+      'Recovery candidate channel mismatch; historical channels inconsistent with the release source require maintainer reconciliation without rewriting retained artifacts',
     );
   const identity = candidate({
     sha: summary.sha,
@@ -45,6 +45,7 @@ function verifyRecoveryRun(run, summary, repository, runId) {
     version: summary.version,
     actualVersion: summary.version,
     npmTag: summary.channel,
+    releaseRef: summary.releaseRef,
   });
   if (summary.jobs?.ci?.result !== 'success' || summary.jobs?.['native-security']?.result !== 'success')
     throw new Error('Original release gates did not pass');
@@ -81,7 +82,7 @@ function resolveCandidateSource({ sha, version, npmTag, releaseRef }, git) {
   }
   if (!Buffer.from(candidateAction).equals(Buffer.from(trustedAction))) throw new Error(policyError);
   git(['merge-base', '--is-ancestor', actualSha, `refs/remotes/origin/${policy.targetRef}`]);
-  return candidate({ sha, actualSha, version, actualVersion, npmTag });
+  return candidate({ sha, actualSha, version, actualVersion, npmTag, releaseRef });
 }
 
 function gh(args) {

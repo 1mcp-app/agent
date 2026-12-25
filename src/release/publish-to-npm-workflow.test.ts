@@ -36,7 +36,10 @@ describe('publish-to-npm workflow', () => {
       ),
     ).toBe(true);
   });
-  it('validates retained source using trusted scripts without executing historical candidate scripts', () => {
+  it.each([
+    ['main', '1.2.3-canary.1', 'next'],
+    ['release-0.40', '0.40.5', 'v0-40'],
+  ])('validates %s using only the dispatch policy', (releaseRef, version, channel) => {
     const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'trusted-publication-'));
     try {
       fs.mkdirSync(path.join(cwd, '.release-policy/scripts'), { recursive: true });
@@ -48,7 +51,7 @@ describe('publish-to-npm workflow', () => {
         path.join(cwd, 'scripts/release-artifacts.cjs'),
         "throw new Error('historical policy executed');",
       );
-      fs.writeFileSync(path.join(cwd, 'package.json'), JSON.stringify({ version: '1.2.3-canary.1' }));
+      fs.writeFileSync(path.join(cwd, 'package.json'), JSON.stringify({ version }));
       const git = (...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: 'pipe' }).trim();
       git('init');
       git('config', 'user.name', 'Release test');
@@ -58,12 +61,12 @@ describe('publish-to-npm workflow', () => {
       const step = workflow.jobs.publish.steps.find(
         (item: { name?: string }) => item.name === 'Validate retained candidate',
       );
-      const version = '1.2.3-canary.1';
       const sha = git('rev-parse', 'HEAD');
       const inputs: Record<string, string> = {
         release_sha: sha,
         version,
-        npm_tag: validateReleaseInputs({ targetRef: 'main', version, tagExists: () => false }).npmTag,
+        release_ref: releaseRef,
+        npm_tag: validateReleaseInputs({ targetRef: releaseRef, version, tagExists: () => false }).npmTag,
         artifact_run_id: '123456',
       };
       expect(step.env).not.toHaveProperty('APPROVAL_REF');
@@ -82,7 +85,7 @@ describe('publish-to-npm workflow', () => {
         env: { ...process.env, ...environment },
       });
       expect(result.status, result.stderr).toBe(0);
-      expect(JSON.parse(result.stdout)).toMatchObject({ sha, version, channel: 'next' });
+      expect(JSON.parse(result.stdout)).toMatchObject({ sha, version, releaseRef, channel });
       fs.mkdirSync(path.join(cwd, 'artifacts'));
       fs.writeFileSync(path.join(cwd, 'artifacts/package.tgz'), 'retained tested bytes');
       execFileSync(process.execPath, ['.release-policy/scripts/release-artifacts.cjs', 'record', 'artifacts'], {
@@ -92,7 +95,8 @@ describe('publish-to-npm workflow', () => {
       expect(JSON.parse(fs.readFileSync(path.join(cwd, 'artifacts/npm.json'), 'utf8'))).toMatchObject({
         sha,
         version,
-        channel: 'next',
+        releaseRef,
+        channel,
       });
       expect(environment.RELEASE_SHA).toBe(sha);
     } finally {
@@ -110,14 +114,15 @@ describe('publish-to-npm workflow', () => {
     });
     const publication = steps.find((step: { run?: string }) => step.run?.includes('release-publications.cjs'));
     expect(publication.run).toContain('node .release-policy/scripts/release-publications.cjs');
+    expect(publication.env.RELEASE_REF).toBe('${{ inputs.release_ref }}');
     expect(publication.env.RELEASE_SHA).toBe('${{ inputs.release_sha }}');
     expect(publication).not.toHaveProperty('working-directory');
   });
   it.each([
-    ['release-pipeline.yml', 'package'],
-    ['build-binaries.yml', 'binaries'],
-    ['build-docker-images.yml', 'docker'],
-  ])('%s records artifacts with the trusted channel policy', (file, job) => {
+    ['release-pipeline.yml', 'package', '${{ needs.validate.outputs.release_ref }}'],
+    ['build-binaries.yml', 'binaries', "${{ inputs.release_ref || 'main' }}"],
+    ['build-docker-images.yml', 'docker', '${{ inputs.release_ref }}'],
+  ])('%s records artifacts with the trusted channel policy', (file, job, releaseRef) => {
     const artifactWorkflow = parse(fs.readFileSync(`.github/workflows/${file}`, 'utf8'));
     const steps = artifactWorkflow.jobs[job].steps;
     const policyIndex = steps.findIndex((step: { with?: { path?: string } }) => step.with?.path === '.release-policy');
@@ -126,10 +131,29 @@ describe('publish-to-npm workflow', () => {
     const records = steps.filter((step: { run?: string }) => step.run?.includes('release-artifacts.cjs'));
     expect(records.length).toBeGreaterThan(0);
     for (const step of records) {
+      expect(step.env.RELEASE_REF).toBe(releaseRef);
       expect(steps.indexOf(step)).toBeGreaterThan(policyIndex);
       expect(step.run).toContain('node .release-policy/scripts/release-artifacts.cjs');
       expect(step.run).not.toContain('node scripts/release-artifacts.cjs');
     }
+  });
+  it('only accepts a maintenance Docker alias matching the release line', () => {
+    const docker = parse(fs.readFileSync('.github/workflows/build-docker-images.yml', 'utf8'));
+    const step = docker.jobs.docker.steps.find((item: { name: string }) => item.name === 'Validate release ref');
+    const validate = (tag: string) =>
+      spawnSync('bash', ['-c', step.run], {
+        env: {
+          ...process.env,
+          RELEASE_REF: 'release-0.40',
+          RELEASE_SHA: 'a'.repeat(40),
+          VERSION: '0.40.5',
+          VERSION_TAG: 'v0.40.5',
+          DOCKER_RAW_TAG: tag,
+          IS_PRERELEASE: 'false',
+        },
+      }).status;
+    expect(validate('v0.40')).toBe(0);
+    for (const tag of ['latest', 'lite', 'v0', 'v0.41']) expect(validate(tag)).not.toBe(0);
   });
   it('excludes tags on other release branches when rendering the resolved changelog range', () => {
     const generate = workflow.jobs.publish.steps.find(
