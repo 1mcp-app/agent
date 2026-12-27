@@ -67,10 +67,13 @@ export class SearchEngine {
     if (!transport) {
       return servers;
     }
+    const matchesTransport = (type: string | undefined) =>
+      type === transport || (transport === 'http' && type === 'streamable-http');
+
     return servers.filter(
       (server) =>
-        (server.remotes && server.remotes.some((remote) => remote.type === transport)) ||
-        (server.packages && server.packages.some((pkg) => pkg.transport?.type === transport)),
+        (server.remotes && server.remotes.some((remote) => matchesTransport(remote.type))) ||
+        (server.packages && server.packages.some((pkg) => matchesTransport(pkg.transport?.type))),
     );
   }
 
