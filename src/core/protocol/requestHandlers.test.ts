@@ -8,7 +8,7 @@ import {
 import type { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport, StreamableHTTPError } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import type { Server } from '@modelcontextprotocol/sdk/server/index.js';
-import { CallToolRequestSchema } from '@modelcontextprotocol/sdk/types.js';
+import { CallToolRequestSchema, PingRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 
 import {
   ClientStatus,
@@ -16,11 +16,11 @@ import {
   type OutboundConnection,
   type OutboundConnections,
 } from '@src/core/types/index.js';
+import logger from '@src/logger/logger.js';
 import {
   createLegacyOutboundConnection,
   getLegacyClient,
   getLegacyTransport,
-  requestLegacyOutbound,
 } from '@src/sdk/legacy/client/runtime/legacyOutboundConnection.js';
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -346,27 +346,45 @@ describe('Request Handlers', () => {
   });
 
   describe('Ping Handler Logic', () => {
-    // Test the core ping handler logic directly
     const createPingHandler = (clients: OutboundConnections) => {
-      return async () => {
-        // Health check all connected upstream clients (replicated from actual implementation)
-        const healthCheckPromises = Array.from(clients.entries()).map(async ([_clientName, clientInfo]) => {
-          if (clientInfo.status === ClientStatus.Connected) {
-            try {
-              await requestLegacyOutbound(clientInfo, 'ping');
-            } catch (_error) {
-              // Silent failure - just log internally without console output
-            }
-          }
-        });
-
-        // Wait for all health checks to complete (but don't fail if some fail)
-        await Promise.allSettled(healthCheckPromises);
-
-        // Always return successful pong response
-        return {};
-      };
+      registerRequestHandlers(clients, mockInboundConn);
+      const handler = mockServer.setRequestHandler.mock.calls.find(
+        ([schema]: [unknown]) => schema === PingRequestSchema,
+      )?.[1];
+      if (!handler) throw new Error('Ping handler was not registered');
+      return handler;
     };
+
+    it('pings only the legacy route in a mixed session and reports only that success', async () => {
+      Object.defineProperty(mockOutboundConns.get('client1')!.adapter, 'protocol', {
+        value: { era: 'legacy', revision: '2025-11-25' },
+      });
+      Object.defineProperty(mockOutboundConns.get('client2')!.adapter, 'protocol', {
+        value: { era: 'modern', revision: '2026-07-28' },
+      });
+      mockClient1.ping.mockResolvedValue({});
+      mockClient2.ping.mockRejectedValue(new Error('Unsupported method'));
+
+      await expect(createPingHandler(mockOutboundConns)()).resolves.toEqual({});
+
+      expect(mockClient1.ping).toHaveBeenCalledTimes(1);
+      expect(mockClient2.request).not.toHaveBeenCalled();
+      expect(logger.info).toHaveBeenCalledTimes(1);
+      expect(logger.warn).not.toHaveBeenCalled();
+    });
+
+    it('acknowledges an all-modern fanout without dispatching or reporting a ping result', async () => {
+      for (const { adapter } of mockOutboundConns.values()) {
+        Object.defineProperty(adapter, 'protocol', { value: { era: 'modern', revision: '2026-07-28' } });
+      }
+
+      await expect(createPingHandler(mockOutboundConns)()).resolves.toEqual({});
+
+      expect(mockClient1.request).not.toHaveBeenCalled();
+      expect(mockClient2.request).not.toHaveBeenCalled();
+      expect(logger.info).not.toHaveBeenCalled();
+      expect(logger.warn).not.toHaveBeenCalled();
+    });
 
     it('should ping all connected clients during health check', async () => {
       mockClient1.ping.mockResolvedValue({});
