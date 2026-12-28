@@ -1,5 +1,6 @@
 import { Client as ModernClient } from '@modelcontextprotocol/client';
 
+import type { ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
@@ -40,6 +41,7 @@ describe('real transport trace carriers', () => {
       const directory = await mkdtemp(path.join(tmpdir(), '1mcp-tracing-'));
       const assignedSession = randomUUID();
       const retired: Array<string | undefined> = [];
+      let proxyProcess: ChildProcess | undefined;
       const cleanup: Array<() => Promise<unknown>> = [() => rm(directory, { recursive: true, force: true })];
       try {
         const upstream = new Client(
@@ -127,6 +129,7 @@ describe('real transport trace carriers', () => {
           });
           cleanup.push(() => client.close());
           await client.connect(proxy as never);
+          proxyProcess = proxy['_process'];
           await expect(
             client.request({
               method: 'tools/call',
@@ -172,6 +175,7 @@ describe('real transport trace carriers', () => {
                   });
           cleanup.push(() => client.close());
           await client.connect(transport);
+          if (transport instanceof StdioClientTransport) proxyProcess = transport['_process'];
           for (const traceparent of [parent, 'malformed-private-carrier']) {
             const result = (await client.request(
               {
@@ -213,6 +217,11 @@ describe('real transport trace carriers', () => {
       }
       if (transportKind === 'legacy-proxy') expect(retired).toEqual([assignedSession]);
       if (transportKind === 'modern-proxy') expect(retired).toEqual([]);
+      if (transportKind === 'legacy-proxy' || transportKind === 'modern-proxy') {
+        // The SDK may escalate to signals when a child does not exit after stdin EOF.
+        expect(proxyProcess?.exitCode).toBe(0);
+        expect(proxyProcess?.signalCode).toBeNull();
+      }
     },
   );
 });

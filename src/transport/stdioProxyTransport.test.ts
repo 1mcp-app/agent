@@ -554,6 +554,88 @@ describe('StdioProxyTransport', () => {
       expect(http.close).toHaveBeenCalledOnce();
     });
 
+    it('drains a reply received after stdin EOF before retiring the session', async () => {
+      const { http } = await negotiate('assigned');
+      const stdio = proxy['stdioTransport'];
+      await stdio.onmessage!({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
+      proxy['onStdinEnd']();
+      expect(http.close).not.toHaveBeenCalled();
+      expect(http.terminateSession).not.toHaveBeenCalled();
+      await http.onmessage!({ jsonrpc: '2.0', id: 1, result: { tools: [] } });
+      expect(stdio.send).toHaveBeenCalledWith(expect.objectContaining({ id: 1 }));
+      expect(http.terminateSession).toHaveBeenCalledOnce();
+      expect(stdio.send).toHaveBeenCalledBefore(vi.mocked(http.terminateSession));
+    });
+
+    it('allows a request already preparing context at EOF to reach HTTP', async () => {
+      const { http } = await negotiate('assigned');
+      let release!: () => void;
+      proxy['options'].createContextProof = () =>
+        new Promise((resolve) => {
+          release = () => resolve(undefined);
+        });
+      const forwarding = proxy['stdioTransport'].onmessage!({ jsonrpc: '2.0', id: 3, method: 'tools/list' });
+      proxy['onStdinEnd']();
+      release();
+      await forwarding;
+      expect(http.send).toHaveBeenCalledTimes(2);
+      await http.onmessage!({ jsonrpc: '2.0', id: 3, result: { tools: [] } });
+      expect(http.terminateSession).toHaveBeenCalledOnce();
+    });
+
+    it('bounds EOF waiting without deleting an unanswered session', async () => {
+      const { http } = await negotiate('assigned');
+      await proxy['stdioTransport'].onmessage!({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
+      vi.useFakeTimers();
+      try {
+        proxy['onStdinEnd']();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(http.close).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(http.close).toHaveBeenCalledOnce();
+        expect(http.terminateSession).not.toHaveBeenCalled();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('keeps opposite directions independent when the client and server reuse the same ID', async () => {
+      const { http } = await negotiate('assigned');
+      await proxy['stdioTransport'].onmessage!({ jsonrpc: '2.0', id: 4, method: 'tools/list' });
+      await http.onmessage!({ jsonrpc: '2.0', id: 4, method: 'roots/list' });
+      await http.onmessage!({ jsonrpc: '2.0', id: 4, result: { tools: [] } });
+      await proxy.close();
+      expect(http.terminateSession).not.toHaveBeenCalled();
+    });
+
+    it('does not retire while forwarding a reply to an upstream request', async () => {
+      const { http } = await negotiate('assigned');
+      await http.onmessage!({ jsonrpc: '2.0', id: 'check', method: 'ping' });
+      let finish!: () => void;
+      const sent = new Promise<void>((resolve) => {
+        finish = resolve;
+      });
+      vi.mocked(http.send).mockReturnValueOnce(sent);
+      const forwarding = proxy['stdioTransport'].onmessage!({ jsonrpc: '2.0', id: 'check', result: {} });
+      await vi.waitFor(() => expect(http.send).toHaveBeenCalledTimes(2));
+      await proxy.close();
+      finish();
+      await forwarding;
+      expect(http.terminateSession).not.toHaveBeenCalled();
+    });
+
+    it('can retire once an error reply to an upstream request has been forwarded', async () => {
+      const { http } = await negotiate('assigned');
+      await http.onmessage!({ jsonrpc: '2.0', id: 0, method: 'roots/list' });
+      await proxy['stdioTransport'].onmessage!({
+        jsonrpc: '2.0',
+        id: 0,
+        error: { code: -32601, message: 'unavailable' },
+      });
+      await proxy.close();
+      expect(http.terminateSession).toHaveBeenCalledOnce();
+    });
+
     it('retires after an error reply, including when the client reuses its initialize ID', async () => {
       const { http } = await negotiate('assigned');
       await proxy['stdioTransport'].onmessage!({ jsonrpc: '2.0', id: 0, method: 'tools/list' });
