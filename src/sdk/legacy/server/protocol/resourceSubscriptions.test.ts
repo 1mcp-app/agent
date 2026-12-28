@@ -1258,6 +1258,47 @@ describe('owned legacy resource subscriptions', () => {
     expect(bob.adapter.notify).not.toHaveBeenCalled();
   });
 
+  it('rechecks later sources and new candidates when detaching a feed synchronously changes visibility', async () => {
+    vi.useFakeTimers();
+    const owner = fixture();
+    Object.assign(upstream, { capabilities: { tools: { listChanged: true } }, status: 'connected' });
+    const peer = (name: string) => ({ ...upstream, name, adapter: { ...upstream.adapter } });
+    connections.set('later', peer('later'));
+    const candidate = peer('candidate');
+    Object.assign(upstream.adapter, { protocol: { era: 'modern' } });
+    const beforeAbort = new Map([['later', 'later']]);
+    mocks.visibility.mockReturnValue({ serverCandidates: new Map(beforeAbort).set('backend', 'backend') });
+    for (const connection of connections.values()) {
+      registerOwnedCatalogConnection(connections, owner, connection, 'tools');
+    }
+
+    const gate = deferred();
+    mocks.coverage.mockReturnValue(gate.promise.then(() => ({ toolsListChanged: true })));
+    loseCatalog();
+    await vi.advanceTimersByTimeAsync(1000);
+    const signal: AbortSignal = mocks.coverage.mock.calls[0][2];
+
+    // Checking the last source on the recovering feed primes the cache, then detaching it aborts recovery.
+    const afterAbort = new Map([['candidate', 'candidate']]);
+    const checked = vi.spyOn(afterAbort, 'has');
+    signal.addEventListener('abort', () => {
+      mocks.visibility.mockReturnValue({ serverCandidates: afterAbort });
+      gate.resolve();
+    });
+    mocks.visibility.mockReturnValue({ serverCandidates: beforeAbort });
+    connections.set('candidate', candidate);
+    let scan: string[] = [];
+    bindOwnedCatalogRefresh(connections, owner, async () => {
+      // Snapshot before rebinding can independently resolve visibility again.
+      scan = checked.mock.calls.map(([key]) => key);
+    });
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(signal.aborted).toBe(true);
+    expect(scan[0]).toBe('later');
+    expect(scan).toContain('candidate');
+    expect(owner.adapter.close).not.toHaveBeenCalled();
+  });
+
   it('drops stale visibility on the next tick and rechecks permissions after an awaited refresh', async () => {
     vi.useFakeTimers();
     const owner = fixture();
@@ -1289,6 +1330,14 @@ describe('owned legacy resource subscriptions', () => {
     await vi.advanceTimersByTimeAsync(1000);
     enqueueOwnedCatalogNotification(connections, owner, upstream, change);
     await vi.advanceTimersByTimeAsync(0);
+    expect(owner.adapter.notify).toHaveBeenCalledOnce();
+
+    // Queue while covered, then revoke before the delivery task runs.
+    refresh.mockClear();
+    enqueueOwnedCatalogNotification(connections, owner, upstream, change);
+    allowed = false;
+    await vi.advanceTimersByTimeAsync(0);
+    expect(refresh).toHaveBeenCalledOnce();
     expect(owner.adapter.notify).toHaveBeenCalledOnce();
   });
 
