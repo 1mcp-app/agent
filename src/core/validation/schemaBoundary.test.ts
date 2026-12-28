@@ -1,7 +1,14 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { Worker } from 'node:worker_threads';
+
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { SCHEMA_LIMITS, SchemaBoundary } from './schemaBoundary.js';
 import { captureJson } from './schemaPolicy.js';
+
+vi.mock('node:worker_threads', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:worker_threads')>();
+  return { ...actual, Worker: vi.fn(actual.Worker) };
+});
 
 const binding = { routeKey: 'server/tool', generation: '1' };
 const pools: SchemaBoundary[] = [];
@@ -225,6 +232,46 @@ describe('accepted schema safety limits', () => {
         false,
       ),
     ).toThrow('schema_budget_exceeded');
+  });
+  describe('when worker construction throws', () => {
+    const spawnFailure = () => {
+      throw new Error('injected spawn failure');
+    };
+    const createWorker = vi.mocked(Worker).getMockImplementation()!;
+
+    beforeEach(() => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+      vi.mocked(Worker).mockClear();
+    });
+    afterEach(() => {
+      vi.useRealTimers();
+      vi.mocked(Worker).mockReset().mockImplementation(createWorker);
+    });
+
+    it('resolves the queued admission after the retry', async () => {
+      vi.mocked(Worker).mockImplementationOnce(spawnFailure);
+      const admission = pool().admit({ type: 'object' }, binding);
+      expect(Worker).toHaveBeenCalledTimes(1);
+
+      await vi.advanceTimersByTimeAsync(1000);
+      await expect(admission).resolves.toMatchObject(binding);
+      expect(Worker).toHaveBeenCalledTimes(2);
+    });
+
+    it('rejects the queued admission at its original deadline, whatever the retries', async () => {
+      vi.mocked(Worker).mockImplementation(spawnFailure);
+      const settled = vi.fn();
+      const admission = pool().admit({ type: 'object' }, binding);
+      admission.catch(settled);
+
+      await vi.advanceTimersByTimeAsync(SCHEMA_LIMITS.readyMs - 1);
+      expect(vi.mocked(Worker).mock.calls.length).toBeGreaterThan(2);
+      expect(settled).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(1);
+      expect(settled).toHaveBeenCalledOnce();
+      await expect(admission).rejects.toMatchObject({ code: 'schema_evaluation_unavailable', retryable: true });
+    });
   });
   it('recovers after an unexpected worker exit and a running cancellation', async () => {
     const boundary = pool();
