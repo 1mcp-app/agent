@@ -38,6 +38,8 @@ describe('real transport trace carriers', () => {
     '%s inbound preserves propagation to stdio upstream',
     async (transportKind) => {
       const directory = await mkdtemp(path.join(tmpdir(), '1mcp-tracing-'));
+      const assignedSession = randomUUID();
+      const retired: Array<string | undefined> = [];
       const cleanup: Array<() => Promise<unknown>> = [() => rm(directory, { recursive: true, force: true })];
       try {
         const upstream = new Client(
@@ -72,6 +74,10 @@ describe('real transport trace carriers', () => {
         cleanup.push(() => ServerManager.resetInstance());
         const app = express();
         app.use(express.json());
+        app.use((req, _res, next) => {
+          if (req.method === 'DELETE') retired.push(req.get('mcp-session-id'));
+          next();
+        });
         if (transportKind === 'modern-proxy') {
           setupModernHttpRoutes(app as never, manager as never, [], createModernInboundLegacyBridge, {
             allowsHost: () => true,
@@ -93,7 +99,7 @@ describe('real transport trace carriers', () => {
             await transport.handlePostMessage(req, res, req.body);
           });
         } else {
-          const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: () => randomUUID() });
+          const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: () => assignedSession });
           await manager.connectTransport(transport, 'tracing-http', {});
           app.all('/mcp', async (req, res) => {
             await transport.handleRequest(req, res, req.body);
@@ -205,6 +211,8 @@ describe('real transport trace carriers', () => {
       } finally {
         for (const close of cleanup.reverse()) await close();
       }
+      if (transportKind === 'legacy-proxy') expect(retired).toEqual([assignedSession]);
+      if (transportKind === 'modern-proxy') expect(retired).toEqual([]);
     },
   );
 });

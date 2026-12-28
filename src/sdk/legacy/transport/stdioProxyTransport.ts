@@ -21,6 +21,8 @@ import { ClientInfoExtractor } from '@src/utils/client/clientInfoExtractor.js';
 import { z } from 'zod';
 
 const modernClientInfoSchema = z.object({ name: z.string(), version: z.string(), title: z.unknown().optional() });
+const SESSION_TERMINATION_TIMEOUT_MS = 750;
+const MAX_TRACKED_REQUESTS = 1024;
 
 /**
  * STDIO Proxy Transport Options
@@ -67,6 +69,11 @@ export class StdioProxyTransport {
   private serverUrl: URL;
   private downstreamPin?: ProtocolEraPin;
   private legacyInitializeRequestId?: string | number;
+  private negotiatedSessionId?: string;
+  private pendingLegacyRequests?: Set<string | number> = new Set();
+  private readonly onStdinEnd = () => {
+    void this.close().catch(() => logger.error('stdioProxyTransport.error.closing.stdio.proxy.7c69038d'));
+  };
   private readonly connectionTimestamp: string;
 
   constructor(private options: StdioProxyTransportOptions) {
@@ -125,12 +132,16 @@ export class StdioProxyTransport {
       // Start HTTP transport connection
       this.httpStarted = true;
       await this.httpTransport.start();
+      if (this.closePromise) return this.closePromise;
 
       logger.info('stdioProxyTransport.connected.to.1mcp.http.server.a68b24a9');
 
       // Start STDIO transport
       this.stdioStarted = true;
+      // The legacy stdio SDK handles data and errors but does not close on EOF.
+      process.stdin.once('end', this.onStdinEnd);
       await this.stdioTransport.start();
+      if (this.closePromise) return this.closePromise;
       this.isConnected = true;
 
       logger.info('stdioProxyTransport.stdio.proxy.started.successfully.a07d7f6c');
@@ -183,6 +194,7 @@ export class StdioProxyTransport {
       withMcpTraceContext('params' in message ? message.params : undefined, async () => {
         try {
           this.classifyDownstreamFrame(message);
+          this.trackLegacyRequest(message);
           if ('result' in message) message = { ...message, result: stripBaggage(message.result) };
           // Capture client facts once for the logical proxy session.
           if (!this.initializeIntercepted) {
@@ -211,6 +223,7 @@ export class StdioProxyTransport {
           );
 
           // Forward to HTTP server
+          if (this.closePromise) return;
           await this.httpTransport.send(enhancedMessage as never);
         } catch (error) {
           logger.error('stdioProxyTransport.error.forwarding.stdio.message.to.http.a4e22130', { error });
@@ -289,10 +302,26 @@ export class StdioProxyTransport {
     };
   }
 
-  private observeUpstreamFrame(message: JSONRPCMessage): void {
-    if (this.downstreamPin?.era !== 'legacy' || !('id' in message) || message.id !== this.legacyInitializeRequestId) {
+  private trackLegacyRequest(message: JSONRPCMessage): void {
+    if (this.downstreamPin?.era !== 'legacy' || !('method' in message) || !('id' in message)) return;
+    const pending = this.pendingLegacyRequests;
+    if (!pending) return;
+    // Ambiguous IDs or excess outstanding work must fall back to server expiry.
+    const oversized = typeof message.id === 'string' && message.id.length > 1024;
+    if (oversized || pending.has(message.id) || pending.size >= MAX_TRACKED_REQUESTS) {
+      this.pendingLegacyRequests = undefined;
       return;
     }
+    pending.add(message.id);
+  }
+
+  private observeUpstreamFrame(message: JSONRPCMessage): void {
+    if (this.downstreamPin?.era !== 'legacy' || 'method' in message || !('id' in message)) return;
+    if (typeof message.id !== 'number' && typeof message.id !== 'string') return;
+    // HTTP send can resolve when an SSE response starts, before the request completes.
+    this.pendingLegacyRequests?.delete(message.id);
+    if (message.id !== this.legacyInitializeRequestId) return;
+    this.legacyInitializeRequestId = undefined;
     if (!('result' in message)) return;
     const result = message.result;
     const revision =
@@ -307,6 +336,7 @@ export class StdioProxyTransport {
     }
     this.downstreamPin = classified.value;
     this.httpTransport.setProtocolVersion(classified.value.revision);
+    this.negotiatedSessionId = this.httpTransport.sessionId;
   }
 
   private isProtocolFailure(error: unknown): error is GatewayFailure {
@@ -441,21 +471,38 @@ export class StdioProxyTransport {
     return message;
   }
 
-  /**
-   * Close the proxy transport
-   */
+  private async retireSession(): Promise<void> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, SESSION_TERMINATION_TIMEOUT_MS);
+    });
+    try {
+      await Promise.race([this.httpTransport.terminateSession(), deadline]);
+    } catch {
+      // Best effort. Expiry remains the fallback if the server refuses termination.
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   async close(): Promise<void> {
     if (this.closePromise) return this.closePromise;
     if (!this.httpStarted && !this.stdioStarted && !this.isConnected) return;
 
     this.isConnected = false;
     this.closePromise = (async () => {
+      process.stdin.off('end', this.onStdinEnd);
       this.httpTransport.onmessage = undefined;
       this.httpTransport.onerror = undefined;
       this.httpTransport.onclose = undefined;
       this.stdioTransport.onmessage = undefined;
       this.stdioTransport.onerror = undefined;
       this.stdioTransport.onclose = undefined;
+
+      // This transport starts unseeded. Only retire its own negotiated legacy
+      // session, never a logical context ID. Closing HTTP aborts a stalled DELETE.
+      const ownsSession = this.negotiatedSessionId && this.httpTransport.sessionId === this.negotiatedSessionId;
+      if (ownsSession && this.pendingLegacyRequests?.size === 0) await this.retireSession();
 
       const closers: Array<Promise<void>> = [];
       if (this.httpStarted) closers.push(this.httpTransport.close());
