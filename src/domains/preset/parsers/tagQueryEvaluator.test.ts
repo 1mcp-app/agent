@@ -2,6 +2,7 @@
  * Tests for TagQueryEvaluator
  */
 import { TagQueryEvaluator } from '@src/domains/preset/parsers/tagQueryEvaluator.js';
+import { TagQueryParser } from '@src/domains/preset/parsers/tagQueryParser.js';
 import { TagQuery } from '@src/domains/preset/types/presetTypes.js';
 
 import { describe, expect, it } from 'vitest';
@@ -55,6 +56,31 @@ describe('TagQueryEvaluator', () => {
       expect(TagQueryEvaluator.evaluate(query, ['web', 'api', 'secure'])).toBe(true);
       expect(TagQueryEvaluator.evaluate(query, ['web'])).toBe(false);
       expect(TagQueryEvaluator.evaluate(query, ['secure'])).toBe(false);
+    });
+
+    it.each<[string, TagQuery]>([
+      ['tag', { tag: 'web' }],
+      ['$or', { $or: [{ tag: 'web' }] }],
+      ['$and', { $and: [{ tag: 'web' }] }],
+      ['$in', { $in: ['web'] }],
+      ['field $in', { tags: { $in: ['web'] } } as TagQuery],
+    ])('should ignore tag case in %s queries', (_name, query) => {
+      expect(TagQueryEvaluator.evaluate(query, ['Web'])).toBe(true);
+      expect(TagQueryEvaluator.evaluate(query, ['Website'])).toBe(false);
+    });
+
+    it('should exclude a server whose excluded tag has capital letters', () => {
+      const query = TagQueryParser.advancedQueryToJSON('web and not Prod');
+      expect(TagQueryEvaluator.evaluate(query, ['web', 'Prod'])).toBe(false);
+      expect(TagQueryEvaluator.evaluate(query, ['web', 'dev'])).toBe(true);
+    });
+
+    it('should agree with the expression evaluator on tag case', () => {
+      const expression = TagQueryParser.parseAdvanced('Web and (API or Database) and not Prod');
+      const query = TagQueryParser.expressionToJSON(expression);
+      for (const tags of [['Web', 'API'], ['web', 'Database'], ['Web', 'API', 'Prod'], ['Web']]) {
+        expect(TagQueryEvaluator.evaluate(query, tags)).toBe(TagQueryParser.evaluate(expression, tags));
+      }
     });
 
     it('should handle empty queries', () => {
