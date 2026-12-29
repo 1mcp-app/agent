@@ -50,9 +50,12 @@ export function registerRequestHandlers(
   getLegacyInboundServer(inboundConn).setRequestHandler(
     PingRequestSchema,
     withErrorHandling(async () => {
-      // Health check all connected upstream clients
+      // Probe connected upstreams that still support the legacy ping method.
       const healthCheckPromises = Array.from(outboundConns.entries()).map(async ([_clientName, outboundConn]) => {
         if (outboundConn.status === ClientStatus.Connected) {
+          // MCP 2026-07-28 removed ping. Only record results for probes we actually issue.
+          if (outboundConn.adapter.protocol?.era === 'modern') return;
+
           try {
             await requestLegacyOutbound(outboundConn, 'ping');
             logger.info('requestHandlers.health.check.successful.for.client.e172fbf8');
