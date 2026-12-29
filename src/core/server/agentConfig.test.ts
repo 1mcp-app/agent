@@ -63,6 +63,7 @@ describe('AgentConfigManager', () => {
         port: 3050,
         inboundHttpEra: 'dual',
         httpBodyLimit: '100kb',
+        catalogMaxAgeMs: 30000,
         trustProxy: 'loopback',
         admin: {
           enabled: true,

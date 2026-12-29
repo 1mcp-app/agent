@@ -438,7 +438,14 @@ describe('modern param headers through real gateway and SDK peer', () => {
           const pending = peer.post(name, { region: 'west', value: 1 });
           if (header !== undefined) pending.set('Mcp-Param-Region', header);
           const response = await pending;
-          expect(response.body, responseEvidence(response)).toMatchObject({ id: 7, error: { code: -32602 } });
+          const expectedError =
+            mode === 'epoch'
+              ? {
+                  code: -32000,
+                  data: { 'app.1mcp/failure': { kind: 'protocol', code: 'schema_evaluation_unavailable' } },
+                }
+              : { code: -32602 };
+          expect(response.body, responseEvidence(response)).toMatchObject({ id: 7, error: expectedError });
           expect(peer.calls).toHaveLength(0);
           expect(peer.listReads()).toBe(1);
         } finally {

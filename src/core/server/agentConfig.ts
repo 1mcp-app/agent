@@ -46,6 +46,7 @@ export interface AgentConfig {
   port: number;
   inboundHttpEra: 'dual' | 'legacy-only';
   httpBodyLimit: number | string;
+  catalogMaxAgeMs: number;
   externalUrl?: string;
   runtimeScopeStoragePath?: string;
   trustProxy: string | boolean;
@@ -160,6 +161,7 @@ export class AgentConfigManager {
       port: PORT,
       inboundHttpEra: 'dual',
       httpBodyLimit: HTTP_REQUEST_BODY_LIMIT,
+      catalogMaxAgeMs: 30000,
       trustProxy: 'loopback',
       admin: {
         enabled: true,

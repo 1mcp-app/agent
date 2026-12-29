@@ -12,6 +12,7 @@ import { parseTemplateConnectionKey } from '@src/core/server/templateIdentity.js
 import { applySourceToolDescription } from '@src/core/server/toolDescriptionOverrides.js';
 import { isBackendDiscoverable } from '@src/core/types/client.js';
 import { type MCPServerParams, type OutboundConnection, type OutboundConnections } from '@src/core/types/index.js';
+import { reuseAdmittedToolSchemas } from '@src/core/validation/admittedToolSchemas.js';
 import { SchemaBoundaryError } from '@src/core/validation/schemaBoundary.js';
 import {
   admitToolSchemas,
@@ -662,7 +663,7 @@ export class CapabilityCatalog {
     if (access.tool.definition && connection) {
       const cached = this.deps.schemaCache.getIfCached(route.connectionKey, route.toolName);
       const fromCache = cached !== null && JSON.stringify(cached) === JSON.stringify(access.tool.definition);
-      const contracts = await admitToolSchemas(access.tool.definition as unknown as Record<string, unknown>, {
+      const contracts = await reuseAdmittedToolSchemas(access.tool.definition as unknown as Record<string, unknown>, {
         routeKey: JSON.stringify(route),
         generation: connection.adapter.connectionId,
         sourceRevision: connection.adapter.protocolRevision,
@@ -685,7 +686,7 @@ export class CapabilityCatalog {
     }
     const cached = this.deps.schemaCache.getIfCached(route.connectionKey, route.toolName);
     if (cached) {
-      const contracts = await admitToolSchemas(cached as unknown as Record<string, unknown>, {
+      const contracts = await reuseAdmittedToolSchemas(cached as unknown as Record<string, unknown>, {
         routeKey: JSON.stringify(route),
         generation: this.deps.outboundConnections.get(route.connectionKey)?.adapter.connectionId ?? '',
         sourceRevision: this.deps.outboundConnections.get(route.connectionKey)?.adapter.protocolRevision,
@@ -722,7 +723,7 @@ export class CapabilityCatalog {
         this.deps.loadSchema,
         queryOptions.signal,
       );
-      const contracts = await admitToolSchemas(tool as unknown as Record<string, unknown>, {
+      const contracts = await reuseAdmittedToolSchemas(tool as unknown as Record<string, unknown>, {
         routeKey: JSON.stringify(route),
         generation: this.deps.outboundConnections.get(route.connectionKey)?.adapter.connectionId ?? '',
         sourceRevision: this.deps.outboundConnections.get(route.connectionKey)?.adapter.protocolRevision,
@@ -855,7 +856,7 @@ export class CapabilityCatalog {
         sourceRevision: adapter.protocolRevision,
         signal: queryOptions.signal,
       };
-      const contracts = await admitToolSchemas(definition as unknown as Record<string, unknown>, binding);
+      const contracts = await reuseAdmittedToolSchemas(definition as unknown as Record<string, unknown>, binding, this);
       phase = 'input_validation';
       const validateOutput = await prepareToolValidation(contracts, targetArgs, binding);
       phase = 'routing_revalidation';

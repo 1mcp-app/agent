@@ -160,11 +160,14 @@ function audit(file: string): Audit[] {
     .map((line) => JSON.parse(line) as Audit);
 }
 
-async function invoke(port: number, invocation: string, delayMs = 0): Promise<Response> {
+async function invoke(port: number, invocation: string, delayMs: number | 'until-release' = 0): Promise<Response> {
   return fetch(`http://127.0.0.1:${port}/api/v1/tool-invocations`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ tool: 'fixture/wait', args: { invocation, delayMs } }),
+    body: JSON.stringify({
+      tool: 'fixture/wait',
+      args: delayMs === 'until-release' ? { invocation, waitForRelease: true } : { invocation, delayMs },
+    }),
     signal: AbortSignal.timeout(12000),
   });
 }
@@ -674,33 +677,39 @@ describe('cooperative runtime real-process lifecycle', () => {
       expect(attached.code, attached.stderr + attached.stdout).toBe(0);
       expect(attached.stdout).toContain('wait');
       const original = owner(s);
-      const slow = invoke(port, 'slow-original', 3500);
+      // CLI startup can outlast a fixed delay on a busy runner. Hold the real
+      // request through the abort and release it only after ownership is checked.
+      const slow = invoke(port, 'slow-original', 'until-release');
       void slow.catch(() => undefined);
-      await eventually(() =>
-        audit(journal).some((event) => event.invocation === 'slow-original' && event.event === 'start'),
-      );
-      let preparing = false;
-      const restarting = run(s, ['serve', '--restart', '--drain-timeout', '0.5', '--on-drain-timeout', 'abort'], {
-        output: (text) => {
-          if (text.includes('Draining')) preparing = true;
-        },
-      });
-      void restarting.catch(() => undefined);
-      await eventually(() => preparing);
-      let refused: Response | undefined;
-      for (let attempt = 0; attempt < 12; attempt++) {
-        const response = await invoke(port, `probe-${attempt}`);
-        if (response.status === 503) {
-          refused = response;
-          break;
+      try {
+        await eventually(() =>
+          audit(journal).some((event) => event.invocation === 'slow-original' && event.event === 'start'),
+        );
+        let preparing = false;
+        const restarting = run(s, ['serve', '--restart', '--drain-timeout', '0.5', '--on-drain-timeout', 'abort'], {
+          output: (text) => {
+            if (text.includes('Draining')) preparing = true;
+          },
+        });
+        void restarting.catch(() => undefined);
+        await eventually(() => preparing);
+        let refused: Response | undefined;
+        for (let attempt = 0; attempt < 12; attempt++) {
+          const response = await invoke(port, `probe-${attempt}`);
+          if (response.status === 503) {
+            refused = response;
+            break;
+          }
+          await pause(20);
         }
-        await pause(20);
+        expect(refused?.status).toBe(503);
+        const aborted = await restarting;
+        expect(aborted.code).not.toBe(0);
+        expect(aborted.stderr + aborted.stdout).toMatch(/aborted|deadline/i);
+        expect(owner(s)).toEqual(original);
+      } finally {
+        fs.writeFileSync(`${journal}.release`, '');
       }
-      expect(refused?.status).toBe(503);
-      const aborted = await restarting;
-      expect(aborted.code).not.toBe(0);
-      expect(aborted.stderr + aborted.stdout).toMatch(/aborted|deadline/i);
-      expect(owner(s)).toEqual(original);
       expect((await slow).status).toBe(200);
       expect((await invoke(port, 'after-resume')).status).toBe(200);
       const retry = await run(s, ['serve', '--restart']);

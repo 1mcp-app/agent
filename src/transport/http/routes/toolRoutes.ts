@@ -10,7 +10,10 @@ import {
   createCapabilityVisibility,
   getCapabilityVisibleServerNames,
 } from '@src/core/capabilities/capabilityVisibility.js';
-import { acquireRuntimeCapabilityCatalog } from '@src/core/capabilities/runtimeCapabilityCatalog.js';
+import {
+  acquireRuntimeCapabilityCatalog,
+  RuntimeCatalogBackendChangedError,
+} from '@src/core/capabilities/runtimeCapabilityCatalog.js';
 import { ToolInvokeOutput, ToolListOutput } from '@src/core/capabilities/schemas/metaToolSchemas.js';
 import { ToolRegistry } from '@src/core/capabilities/toolRegistry.js';
 import { requestLegacyAdapter } from '@src/core/client/legacyAdapterRequest.js';
@@ -485,7 +488,7 @@ export function createToolInvocationsHandler(serverManager: ServerManager) {
               ),
               ...(projectContext ? { projectContext } : {}),
             },
-            { serverConfigs: getServerConfigs(), signal: controller.signal },
+            { serverConfigs: getServerConfigs(), signal: controller.signal, reuse: true },
           );
           const resolved = snapshot.resolve('tools', target.qualifiedName);
           if (!resolved?.connection) {
@@ -494,6 +497,7 @@ export function createToolInvocationsHandler(serverManager: ServerManager) {
           }
           const adapter = resolved.connection.adapter;
           const validateOutput = await snapshot.prepareToolCall(target.qualifiedName, toolArgs, controller.signal);
+          validateOutput.assertCurrent();
           if (resolved.connection.adapter !== adapter || !snapshot.isCurrent())
             throw new SchemaBoundaryError('schema_evaluation_unavailable', true);
           const disabled = getDisabledToolInvocationError(target.serverName, target.toolName);
@@ -501,7 +505,6 @@ export function createToolInvocationsHandler(serverManager: ServerManager) {
             res.status(404).json({ error: disabled });
             return;
           }
-          validateOutput.assertCurrent();
           const decision = await beforeDispatch(connection);
           if (decision === false) throw new SchemaBoundaryError('schema_evaluation_unavailable', true);
           if (typeof decision === 'object' && 'result' in decision) {
@@ -530,7 +533,11 @@ export function createToolInvocationsHandler(serverManager: ServerManager) {
           );
           await validateOutput(upstreamResult);
           res.json({ result: upstreamResult, server: target.serverName, tool: target.toolName });
-        } catch (error) {
+        } catch (caughtError) {
+          const error =
+            caughtError instanceof RuntimeCatalogBackendChangedError
+              ? new SchemaBoundaryError('schema_evaluation_unavailable', true)
+              : caughtError;
           if (error instanceof SchemaBoundaryError && error.code === 'schema_input_invalid') {
             res.json({ result: schemaInputErrorResult(), server: target.serverName, tool: target.toolName });
             return;
@@ -600,6 +607,7 @@ export function createToolInvocationsHandler(serverManager: ServerManager) {
         let snapshot: Awaited<ReturnType<typeof acquireRuntimeCapabilityCatalog>>;
         try {
           snapshot = await acquireRuntimeCapabilityCatalog(connections, selectedVisibility, {
+            reuse: true,
             serverConfigs: getServerConfigs(),
             signal: controller.signal,
           });
@@ -695,6 +703,10 @@ export function createToolInvocationsHandler(serverManager: ServerManager) {
 
       res.json(result);
     } catch (_error) {
+      if (_error instanceof RuntimeCatalogBackendChangedError) {
+        res.status(503).json({ error: 'schema_evaluation_unavailable' });
+        return;
+      }
       logger.error('toolRoutes.api.tool.invocations.handler.error.398a77aa', { error: _error });
       res.status(500).json({ error: 'Internal server error' });
     } finally {

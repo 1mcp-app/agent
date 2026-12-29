@@ -857,7 +857,7 @@ describe('apiRoutes /api/tool-invocations', () => {
           async prepareToolCall(...args: Parameters<runtimeCatalog.RuntimeCapabilitySnapshot['prepareToolCall']>) {
             const prepared = await snapshot.prepareToolCall(...args);
             definition = { name: 'tool', inputSchema: { type: 'object', required: ['new'] } };
-            await acquire(...parameters);
+            await acquire(parameters[0], parameters[1], { ...parameters[2], refresh: true });
             return prepared;
           },
         };

@@ -405,3 +405,17 @@ Modern-to-legacy backend state continuity remains unresolved. Modern calls may u
 Accepts a byte count (`26214400`) or a size string (`100kb`, `25mb`, `1gb`). The equivalent environment variable is `ONE_MCP_HTTP_BODY_LIMIT=25mb`; in `config.toml`, set the top-level key `httpBodyLimit = "25mb"`. Explicit CLI flags override environment variables, which override persisted configuration, and a change requires a runtime restart.
 
 The limit applies to every route of the HTTP endpoint, both JSON and form-encoded bodies. Raise it deliberately: it caps how much memory a single request can consume, so a very large value widens the impact of an unauthenticated or misbehaving client.
+
+## Capability catalog freshness
+
+Warm tool calls reuse complete backend inventories and admitted schemas. Visibility, project/session selection, disabled tools, authorization, preparation and argument validation still run for each call. Backend replacement, configuration and catalog notifications invalidate reuse; a lost notification stream invalidates it immediately, even while the backend stays connected. Recovery must negotiate coverage and refresh the inventory before reliable reuse resumes.
+
+For backends without reliable notifications, `--catalog-max-age-ms <milliseconds>` limits inventory age to **30000 ms** by default. Cache hits do not extend that age. Set `0` to disable invocation reuse for those backends, or an integer up to `3600000` to reduce discovery work at the cost of a longer window before unannounced changes are noticed. Backends with reliable notifications use event-driven invalidation.
+
+```bash
+1mcp serve --catalog-max-age-ms 10000
+```
+
+The environment variable is `ONE_MCP_CATALOG_MAX_AGE_MS`; the top-level `config.toml` key is `catalogMaxAgeMs = 10000`. CLI flags override environment values, then persisted configuration. Negative, fractional, nonnumeric and values above `3600000` are rejected; invalid persisted values prevent startup. Restart the runtime after changing the setting.
+
+A fresh first-page capability listing or an explicit capability refresh bypasses inventory reuse and retries incomplete discovery. Existing pagination cursors retain their captured walk and ordinary staleness checks. Partial listings and failed schema admissions are never treated as complete reusable snapshots.

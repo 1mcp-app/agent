@@ -99,6 +99,7 @@ const explicitNumericOptionsSchema = z.object({
   'session-ttl': authNumeric.sessionTtl,
   'rate-limit-window': authNumeric.rateLimitWindow,
   'rate-limit-max': authNumeric.rateLimitMax,
+  'catalog-max-age-ms': applicationConfigSchema.shape.catalogMaxAgeMs,
   'lazy-cache-max-entries': applicationConfigSchema.shape.lazyLoading.unwrap().shape.cacheMaxEntries,
   'config-reload-debounce': applicationConfigSchema.shape.configReload.unwrap().shape.debounce,
   'lazy-cache-ttl': z.number().int().nonnegative().optional(),

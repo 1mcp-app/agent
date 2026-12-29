@@ -82,6 +82,7 @@ export interface ServeOptions {
   transport?: string;
   'inbound-http-era'?: 'dual' | 'legacy-only';
   'http-body-limit'?: string;
+  'catalog-max-age-ms'?: number;
   port?: number;
   host?: string;
   'external-url'?: string;
@@ -554,6 +555,7 @@ export async function serveCommand(parsedArgv: ServeOptions): Promise<void> {
     serverConfigManager.updateConfig({
       inboundHttpEra: parsedArgv['inbound-http-era'] ?? appConfig.inboundHttpEra ?? 'dual',
       httpBodyLimit: parsedArgv['http-body-limit'] ?? appConfig.httpBodyLimit ?? HTTP_REQUEST_BODY_LIMIT,
+      catalogMaxAgeMs: parsedArgv['catalog-max-age-ms'] ?? appConfig.catalogMaxAgeMs ?? 30000,
       host: effectiveHost,
       port: effectivePort,
       externalUrl: parsedArgv['external-url'],

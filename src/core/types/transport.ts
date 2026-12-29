@@ -109,6 +109,7 @@ export interface ApplicationConfig {
   readonly inboundHttpEra?: 'dual' | 'legacy-only';
   /** Max HTTP request body size: bytes (number) or a size string like `"25mb"`. */
   readonly httpBodyLimit?: number | string;
+  readonly catalogMaxAgeMs?: number;
   readonly port?: number;
   readonly host?: string;
   /** @deprecated Use `logging.level`. Kept as an alias for backward compatibility. */
@@ -541,6 +542,13 @@ export const applicationConfigSchema = z.object({
     })
     .strict()
     .optional(),
+  catalogMaxAgeMs: z
+    .number()
+    .int()
+    .min(0)
+    .max(3600000)
+    .optional()
+    .describe('Maximum catalog age without reliable notifications, in milliseconds; zero disables reuse'),
   lazyLoading: z
     .object({
       enabled: z.boolean().optional().describe('Enable lazy loading for tools'),

@@ -63,7 +63,7 @@ export function registerToolHandlers(
     withInboundProjectAdmission(inboundConn, work);
   const sessionId = getRequestSession(inboundConn);
   const lazy = lazyLoadingOrchestrator?.isEnabled() ?? false;
-  const acquire = async (cursor?: string, signal?: AbortSignal, { upstream = true } = {}) => {
+  const acquire = async (cursor?: string, signal?: AbortSignal, { upstream = true, reuse = false } = {}) => {
     const resolved = lazy
       ? resolveLazyCapabilityVisibility(outboundConns, inboundConn, getRequestSession(inboundConn))
       : resolveCapabilityVisibility(outboundConns, inboundConn, getRequestSession(inboundConn), 'tools');
@@ -81,6 +81,7 @@ export function registerToolHandlers(
     const snapshot = await acquireRuntimeCapabilityCatalog(outboundConns, visibility, {
       serverConfigs,
       signal,
+      reuse,
       internalTools: lazy
         ? internalTools.filter((tool) => !['tool_list', 'tool_schema', 'tool_invoke'].includes(tool.name))
         : internalTools,
@@ -202,6 +203,7 @@ export function registerToolHandlers(
             typeof args.cursor === 'string';
           const { snapshot, visibility, provider, serverConfigs } = await acquire(undefined, extra?.signal, {
             upstream: !toolListContinuation,
+            reuse: request.params.name !== 'tool_list',
           });
           phase = 'routing';
           const resolved = snapshot.resolve('tools', request.params.name);

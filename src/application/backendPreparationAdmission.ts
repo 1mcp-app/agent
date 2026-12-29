@@ -21,7 +21,8 @@ import { getDisabledSourceToolError } from '@src/core/server/disabledTools.js';
 import type { ServerManager } from '@src/core/server/serverManager.js';
 import type { InboundConnectionConfig } from '@src/core/types/server.js';
 import type { MCPServerParams } from '@src/core/types/transport.js';
-import { admitToolSchemas, prepareToolValidation } from '@src/core/validation/toolSchemaBoundary.js';
+import { reuseAdmittedToolSchemas } from '@src/core/validation/admittedToolSchemas.js';
+import { prepareToolValidation } from '@src/core/validation/toolSchemaBoundary.js';
 import {
   PreparationConfigurationError,
   validatePreparationConfig,
@@ -438,7 +439,7 @@ async function admitScopedPreparationTool(
         generation: grant.target.configurationKey,
         signal,
       };
-      const contracts = await admitToolSchemas(nativeDefinition, validationBinding);
+      const contracts = await reuseAdmittedToolSchemas(nativeDefinition, validationBinding);
       await prepareToolValidation(contracts, args, validationBinding);
     });
   if (!(await authorized())) return blocked({ state: 'forbidden', instructions: 'Preparation authorization changed.' });
