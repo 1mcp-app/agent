@@ -536,6 +536,67 @@ describe('StdioProxyTransport', () => {
       expect(onClosed).toHaveBeenCalledOnce();
     });
 
+    it('does not retire a session when two initialize requests overlap and headers are reordered', async () => {
+      proxy = new StdioProxyTransport({ serverUrl: 'http://localhost:3050/mcp' });
+      await proxy.start();
+      const http = proxy['httpTransport'];
+      const stdio = proxy['stdioTransport'];
+      const params = { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'legacy', version: '1' } };
+      await stdio.onmessage!({ jsonrpc: '2.0', method: 'initialize', id: 1, params });
+      await stdio.onmessage!({ jsonrpc: '2.0', method: 'initialize', id: 2, params });
+      Object.assign(http, { sessionId: 'B' });
+      Object.assign(http, { sessionId: 'A' });
+      const failed = { jsonrpc: '2.0', id: 1, error: { code: -32603, message: 'failed' } } as const;
+      const successful = {
+        jsonrpc: '2.0',
+        id: 2,
+        result: { protocolVersion: '2025-11-25', capabilities: {}, serverInfo: { name: 'test', version: '1' } },
+      } as const;
+      await http.onmessage!(failed);
+      await http.onmessage!(successful);
+      expect(stdio.send).toHaveBeenCalledWith(failed);
+      expect(stdio.send).toHaveBeenCalledWith(successful);
+      await proxy.close();
+      expect(http.terminateSession).not.toHaveBeenCalled();
+    });
+
+    it('does not regain retirement authority after a second initialize on the same transport', async () => {
+      const { http } = await negotiate('assigned');
+      await proxy['stdioTransport'].onmessage!({
+        jsonrpc: '2.0',
+        method: 'initialize',
+        id: 2,
+        params: { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'legacy', version: '1' } },
+      });
+      Object.assign(http, { sessionId: 'another' });
+      await http.onmessage!({
+        jsonrpc: '2.0',
+        id: 2,
+        result: { protocolVersion: '2025-11-25', capabilities: {}, serverInfo: { name: 'test', version: '1' } },
+      });
+      await proxy.close();
+      expect(http.terminateSession).not.toHaveBeenCalled();
+    });
+
+    it('forwards an incomplete initialize result without claiming its session', async () => {
+      proxy = new StdioProxyTransport({ serverUrl: 'http://localhost:3050/mcp' });
+      await proxy.start();
+      const http = proxy['httpTransport'];
+      const stdio = proxy['stdioTransport'];
+      await stdio.onmessage!({
+        jsonrpc: '2.0',
+        method: 'initialize',
+        id: 1,
+        params: { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'legacy', version: '1' } },
+      });
+      Object.assign(http, { sessionId: 'unconfirmed' });
+      const result = { jsonrpc: '2.0', id: 1, result: { protocolVersion: '2025-11-25' } } as const;
+      await http.onmessage!(result);
+      expect(stdio.send).toHaveBeenCalledWith(result);
+      await proxy.close();
+      expect(http.terminateSession).not.toHaveBeenCalled();
+    });
+
     it('never substitutes the logical context or a different transport session', async () => {
       const { http } = await negotiate();
       await proxy.close();
@@ -591,7 +652,9 @@ describe('StdioProxyTransport', () => {
         proxy['onStdinEnd']();
         await vi.advanceTimersByTimeAsync(0);
         expect(http.close).not.toHaveBeenCalled();
-        await vi.advanceTimersByTimeAsync(1000);
+        await vi.advanceTimersByTimeAsync(599);
+        expect(http.close).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(1);
         expect(http.close).toHaveBeenCalledOnce();
         expect(http.terminateSession).not.toHaveBeenCalled();
       } finally {

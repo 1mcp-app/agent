@@ -13,7 +13,7 @@ import logger from '@src/logger/logger.js';
 import { injectTraceContext, stripBaggage, withMcpTraceContext } from '@src/observability/tracing/context.js';
 import { toProtocolJSONRPCMessage } from '@src/sdk/contracts/index.js';
 import { StdioServerTransport } from '@src/sdk/legacy/server/stdio.js';
-import { JSONRPCMessage } from '@src/sdk/legacy/types.js';
+import { InitializeResultSchema, JSONRPCMessage } from '@src/sdk/legacy/types.js';
 import { createSseWireLimitedFetch, registerSseWireLimitOwner } from '@src/transport/sseWireLimit.js';
 import type { ClientInfo, ContextData } from '@src/types/context.js';
 import { ClientInfoExtractor } from '@src/utils/client/clientInfoExtractor.js';
@@ -70,6 +70,8 @@ export class StdioProxyTransport {
   private serverUrl: URL;
   private downstreamPin?: ProtocolEraPin;
   private legacyInitializeRequestId?: string | number;
+  private legacyInitializeSeen = false;
+  private legacyInitializeAmbiguous = false;
   private negotiatedSessionId?: string;
   // Each JSON-RPC peer chooses IDs independently.
   private readonly pendingRequests = {
@@ -292,6 +294,13 @@ export class StdioProxyTransport {
     let evidence: { syntax: 'legacy' | 'modern'; revision: unknown };
     if (message.method === 'initialize') {
       evidence = { syntax: 'legacy', revision: record?.protocolVersion };
+      // The SDK exposes a mutable session ID, not a request-scoped response header.
+      // A second initialize makes ownership uncertain for the rest of this transport.
+      if (this.legacyInitializeSeen) {
+        this.legacyInitializeAmbiguous = true;
+        this.negotiatedSessionId = undefined;
+      }
+      this.legacyInitializeSeen = true;
       this.legacyInitializeRequestId = 'id' in message ? message.id : undefined;
     } else if (modernRevision !== undefined) {
       evidence = { syntax: 'modern', revision: modernRevision };
@@ -373,7 +382,10 @@ export class StdioProxyTransport {
     }
     this.downstreamPin = classified.value;
     this.httpTransport.setProtocolVersion(classified.value.revision);
-    this.negotiatedSessionId = this.httpTransport.sessionId;
+    // Keep existing forwarding and version handling; only a complete result proves ownership.
+    if (!this.legacyInitializeAmbiguous && InitializeResultSchema.safeParse(result).success) {
+      this.negotiatedSessionId = this.httpTransport.sessionId;
+    }
   }
 
   private isProtocolFailure(error: unknown): error is GatewayFailure {
