@@ -228,7 +228,7 @@ export function retryExhaustedCatalog(
   if (feed.explicitRetry) return feed.explicitRetry;
   if (feed.retryAt !== 'exhausted' || feed.opening) return;
   if (!supportsListChanged(connection, kind) && !declinedCatalogChanges(connection, kind)) return;
-  const source = Array.from(feed.sources).find(hasCatalogInterest);
+  const source = Array.from(feed.sources).find((entry) => hasCatalogInterest(entry));
   if (!source) return;
   const retry = recoverCatalog(source, feed).finally(() => {
     if (feed.explicitRetry === retry) feed.explicitRetry = undefined;
@@ -665,34 +665,46 @@ async function assertCatalogCurrent(owner: Owner): Promise<void> {
   }
 }
 
-function isCatalogSourceCurrent(owner: Owner, source: CatalogSource): boolean {
+function isCatalogSourceCurrent(owner: Owner, source: CatalogSource, visibilityFor = ownerVisibility): boolean {
   if (!attached(source)) return false;
   const current = source.connection;
   if (source.preparationIdentity) {
     if (preparationCatalogIdentity(current, owner.bindingId) !== source.preparationIdentity) return false;
   } else if (!supportsListChanged(current, source.kind)) return false;
-  const visibility = ownerVisibility(owner, source.kind);
+  const visibility = visibilityFor(owner, source.kind);
   return visibility.serverCandidates.has(source.connectionKey);
 }
 
 // Keep declined lists in the same bounded owner map. They can drive recovery
 // after a loss, but isCatalogSourceCurrent still requires actual coverage.
-function hasCatalogInterest(source: CatalogSource): boolean {
+function hasCatalogInterest(source: CatalogSource, visibilityFor = ownerVisibility): boolean {
   const { owner, connection, kind } = source;
-  if (!source.feed || !declinedCatalogChanges(connection, kind)) return isCatalogSourceCurrent(owner, source);
+  if (!source.feed || !declinedCatalogChanges(connection, kind))
+    return isCatalogSourceCurrent(owner, source, visibilityFor);
   if (owner.inbound.subscriptionListKinds !== undefined || !attached(source)) return false;
   // Yield to the local preparation binding when it can still supply tool changes.
   if (kind === 'tools' && preparationCatalogIdentity(connection, owner.bindingId)) return false;
-  return ownerVisibility(owner, kind).serverCandidates.has(source.connectionKey);
+  return visibilityFor(owner, kind).serverCandidates.has(source.connectionKey);
 }
 
-/** Ordinary clients follow the current catalog; an explicit modern filter pins its sources. */
-async function refreshOrdinaryCatalog(owner: Owner): Promise<void> {
+/** Both passes scan the same owner synchronously. Never retain visibility for async rebinding or delivery. */
+function scanOrdinaryCatalog(owner: Owner): boolean {
+  const byKind = new Map<CatalogSource['kind'], ReturnType<typeof ownerVisibility>>();
+  const visibilityFor: typeof ownerVisibility = (target, kind) => {
+    if (target !== owner) return ownerVisibility(target, kind);
+    const existing = byKind.get(kind);
+    if (existing) return existing;
+    const visibility = ownerVisibility(owner, kind);
+    byKind.set(kind, visibility);
+    return visibility;
+  };
   let changed = false;
   for (const [key, source] of owner.catalogs) {
-    if (hasCatalogInterest(source)) continue;
+    if (hasCatalogInterest(source, visibilityFor)) continue;
     owner.catalogs.delete(key);
     detachCatalog(source);
+    // Detaching a feed can synchronously run abort listeners.
+    if (source.feed) byKind.clear();
     changed = true;
   }
   for (const [key, connection] of owner.connections) {
@@ -704,12 +716,17 @@ async function refreshOrdinaryCatalog(owner: Owner): Promise<void> {
         !(kind === 'tools' && preparationCatalogIdentity(connection, owner.bindingId))
       )
         continue;
-      const visibility = ownerVisibility(owner, kind);
+      const visibility = visibilityFor(owner, kind);
       if (!visibility.serverCandidates.has(key)) continue;
       if (!owner.catalogs.has(`${key}\0${kind}`)) changed = true;
     }
   }
-  if (!changed) return;
+  return changed;
+}
+
+/** Ordinary clients follow the current catalog; an explicit modern filter pins its sources. */
+async function refreshOrdinaryCatalog(owner: Owner): Promise<void> {
+  if (!scanOrdinaryCatalog(owner)) return;
   const bind = async () => {
     if (owner.refreshCatalog) await owner.refreshCatalog();
     for (const kind of owner.catalogKinds) bindOwnedCatalogConnections(owner.connections, owner.inbound, kind);

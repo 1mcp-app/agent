@@ -18,6 +18,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { setupClientToServerNotifications } from './notificationHandlers.js';
 import {
+  bindOwnedCatalogRefresh,
   bindOwnedNotificationAuthorization,
   catchUpRestoredCatalog,
   cleanupOwnedResources,
@@ -36,6 +37,7 @@ const mocks = vi.hoisted(() => ({
   route: vi.fn(),
   acquire: vi.fn().mockResolvedValue({}),
   notification: vi.fn(),
+  visibility: vi.fn(),
   openModern: vi.fn(),
   coverage: vi.fn(),
 }));
@@ -46,7 +48,7 @@ vi.mock('@src/core/capabilities/runtimeCapabilityCatalog.js', () => ({
 vi.mock('@src/core/protocol/requestHandlerUtils.js', () => ({
   filterConnectionsForSession: (connections: unknown) => connections,
   getRequestSession: () => 'session',
-  resolveCapabilityVisibility: () => ({ serverCandidates: new Map([['backend', 'backend']]) }),
+  resolveCapabilityVisibility: mocks.visibility,
 }));
 vi.mock('@src/sdk/legacy/client/runtime/modernSubscriptions.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@src/sdk/legacy/client/runtime/modernSubscriptions.js')>()),
@@ -89,6 +91,7 @@ describe('owned legacy resource subscriptions', () => {
     mocks.request.mockReset().mockResolvedValue({});
     mocks.acquire.mockReset().mockResolvedValue({ hasFailedSources: () => false });
     mocks.notification.mockClear();
+    mocks.visibility.mockReset().mockReturnValue({ serverCandidates: new Map([['backend', 'backend']]) });
     mocks.coverage.mockReset();
     vi.mocked(logger.warn).mockClear();
     mocks.openModern.mockReset().mockImplementation(async (_connection, filter) => ({
@@ -1217,6 +1220,124 @@ describe('owned legacy resource subscriptions', () => {
     authorize.mockResolvedValue(false);
     enqueueOwnedNotification(connections, owner, { method: 'notifications/tools/list_changed' });
     await vi.waitFor(() => expect(owner.adapter.close).toHaveBeenCalledOnce());
+    expect(owner.adapter.notify).toHaveBeenCalledOnce();
+  });
+
+  it('resolves visibility once per ordinary owner and capability kind during a stable monitor tick', async () => {
+    vi.useFakeTimers();
+    const alice = fixture();
+    const bob = fixture();
+    const capabilities = { tools: { listChanged: true }, prompts: { listChanged: true } };
+    Object.assign(upstream, { capabilities, status: 'connected' });
+    const peer = { ...upstream, name: 'peer', adapter: { ...upstream.adapter } };
+    connections.set('peer', peer);
+    mocks.visibility.mockImplementation((_connections, inbound, _session, kind) => {
+      const serverCandidates = new Map([['backend', 'backend']]);
+      if (inbound === alice && kind === 'tools') serverCandidates.set('peer', 'peer');
+      return { serverCandidates };
+    });
+    for (const inbound of [alice, bob]) {
+      for (const backend of connections.values()) {
+        registerOwnedCatalogConnection(connections, inbound, backend, 'tools');
+        registerOwnedCatalogConnection(connections, inbound, backend, 'prompts');
+      }
+    }
+    mocks.visibility.mockClear();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(mocks.visibility).toHaveBeenCalledTimes(4);
+    for (const inbound of [alice, bob]) {
+      for (const kind of ['tools', 'prompts']) {
+        expect(mocks.visibility).toHaveBeenCalledWith(connections, inbound, 'session', kind);
+        enqueueOwnedCatalogNotification(connections, inbound, peer, {
+          method: 'notifications/' + kind + '/list_changed',
+        });
+      }
+    }
+    await vi.advanceTimersByTimeAsync(0);
+    expect(alice.adapter.notify).toHaveBeenCalledOnce();
+    expect(bob.adapter.notify).not.toHaveBeenCalled();
+  });
+
+  it('rechecks later sources and new candidates when detaching a feed synchronously changes visibility', async () => {
+    vi.useFakeTimers();
+    const owner = fixture();
+    Object.assign(upstream, { capabilities: { tools: { listChanged: true } }, status: 'connected' });
+    const peer = (name: string) => ({ ...upstream, name, adapter: { ...upstream.adapter } });
+    connections.set('later', peer('later'));
+    const candidate = peer('candidate');
+    Object.assign(upstream.adapter, { protocol: { era: 'modern' } });
+    const beforeAbort = new Map([['later', 'later']]);
+    mocks.visibility.mockReturnValue({ serverCandidates: new Map(beforeAbort).set('backend', 'backend') });
+    for (const connection of connections.values()) {
+      registerOwnedCatalogConnection(connections, owner, connection, 'tools');
+    }
+
+    const gate = deferred();
+    mocks.coverage.mockReturnValue(gate.promise.then(() => ({ toolsListChanged: true })));
+    loseCatalog();
+    await vi.advanceTimersByTimeAsync(1000);
+    const signal: AbortSignal = mocks.coverage.mock.calls[0][2];
+
+    // Checking the last source on the recovering feed primes the cache, then detaching it aborts recovery.
+    const afterAbort = new Map([['candidate', 'candidate']]);
+    const checked = vi.spyOn(afterAbort, 'has');
+    signal.addEventListener('abort', () => {
+      mocks.visibility.mockReturnValue({ serverCandidates: afterAbort });
+      gate.resolve();
+    });
+    mocks.visibility.mockReturnValue({ serverCandidates: beforeAbort });
+    connections.set('candidate', candidate);
+    let scan: string[] = [];
+    bindOwnedCatalogRefresh(connections, owner, async () => {
+      // Snapshot before rebinding can independently resolve visibility again.
+      scan = checked.mock.calls.map(([key]) => key);
+    });
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(signal.aborted).toBe(true);
+    expect(scan[0]).toBe('later');
+    expect(scan).toContain('candidate');
+    expect(owner.adapter.close).not.toHaveBeenCalled();
+  });
+
+  it('drops stale visibility on the next tick and rechecks permissions after an awaited refresh', async () => {
+    vi.useFakeTimers();
+    const owner = fixture();
+    Object.assign(upstream, { capabilities: { tools: { listChanged: true } }, status: 'connected' });
+    let allowed = true;
+    mocks.visibility.mockImplementation(() => ({
+      serverCandidates: allowed ? new Map([['backend', 'backend']]) : new Map(),
+    }));
+    const refresh = vi.fn().mockResolvedValue(undefined);
+    bindOwnedCatalogRefresh(connections, owner, refresh);
+    registerOwnedCatalogConnection(connections, owner, upstream, 'tools');
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(refresh).not.toHaveBeenCalled();
+    allowed = false;
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(refresh).toHaveBeenCalledOnce();
+    allowed = true;
+    refresh.mockImplementationOnce(async () => {
+      await Promise.resolve();
+      allowed = false;
+    });
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(refresh).toHaveBeenCalledTimes(2);
+    const change = { method: 'notifications/tools/list_changed' };
+    enqueueOwnedCatalogNotification(connections, owner, upstream, change);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(owner.adapter.notify).not.toHaveBeenCalled();
+    allowed = true;
+    await vi.advanceTimersByTimeAsync(1000);
+    enqueueOwnedCatalogNotification(connections, owner, upstream, change);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(owner.adapter.notify).toHaveBeenCalledOnce();
+
+    // Queue while covered, then revoke before the delivery task runs.
+    refresh.mockClear();
+    enqueueOwnedCatalogNotification(connections, owner, upstream, change);
+    allowed = false;
+    await vi.advanceTimersByTimeAsync(0);
+    expect(refresh).toHaveBeenCalledOnce();
     expect(owner.adapter.notify).toHaveBeenCalledOnce();
   });
 
