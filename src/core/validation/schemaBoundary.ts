@@ -72,7 +72,7 @@ function reportTimeout(job: Job, now: number): void {
 }
 
 /**
- * Fixed workers and a single bounded FIFO. No affinity or replicated validator cache:
+ * Bounded worker pool and a single bounded FIFO. No affinity or replicated validator cache:
  * the coordinator only remembers which schemas already compiled, never validators.
  */
 export class SchemaBoundary {
@@ -198,9 +198,14 @@ export class SchemaBoundary {
     });
   }
   private schedule(): void {
-    if (!this.closing && this.queue.length && this.slots.size + this.terminations.size < this.workerCount) {
+    if (this.closing || !this.queue.length) return;
+    // Starting workers already cover queued demand. Racing every worker for one admission
+    // can send its subsequent evaluation to a different, cold validator cache.
+    const busy = [...this.slots].filter((slot) => slot.job).length;
+    const target = Math.min(this.workerCount - this.terminations.size, busy + this.queue.length);
+    if (this.slots.size < target) {
       if (Date.now() >= this.replacementAfter)
-        while (this.slots.size + this.terminations.size < this.workerCount) {
+        while (this.slots.size < target) {
           try {
             this.spawn();
           } catch {

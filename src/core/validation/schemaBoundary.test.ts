@@ -14,8 +14,8 @@ vi.mock('node:worker_threads', async (importOriginal) => {
 
 const binding = { routeKey: 'server/tool', generation: '1' };
 const pools: SchemaBoundary[] = [];
-const pool = () => {
-  const boundary = new SchemaBoundary(1);
+const pool = (workerCount = 1) => {
+  const boundary = new SchemaBoundary(workerCount);
   pools.push(boundary);
   return boundary;
 };
@@ -24,6 +24,23 @@ afterEach(async () => {
   await Promise.all(pools.splice(0).map((item) => item.shutdown()));
 });
 describe('isolated schema boundary', () => {
+  it('keeps serial admission and evaluation on one warm worker and grows only for concurrent demand', async () => {
+    vi.mocked(Worker).mockClear();
+    const boundary = pool(4);
+    const contract = await boundary.admit({ type: 'number' }, binding);
+    expect(Worker).toHaveBeenCalledTimes(1);
+    await expect(boundary.evaluate(contract, 1, binding)).resolves.toEqual({ valid: true });
+    await expect(boundary.evaluate(contract, 'invalid', binding)).rejects.toThrow('schema_input_invalid');
+    expect(Worker).toHaveBeenCalledTimes(1);
+
+    const pair = [boundary.evaluate(contract, 1, binding), boundary.evaluate(contract, 2, binding)];
+    expect(Worker).toHaveBeenCalledTimes(2);
+    await Promise.all(pair);
+    const burst = Array.from({ length: 8 }, (_, i) => boundary.evaluate(contract, i, binding));
+    expect(Worker).toHaveBeenCalledTimes(4);
+    expect(await Promise.all(burst)).toEqual(Array(8).fill({ valid: true }));
+  });
+
   it('accepts an explicit root id equal to the internal resolution base', async () => {
     const boundary = pool();
     const contract = await boundary.admit({ $id: 'https://schema.invalid/', type: 'number' }, binding);

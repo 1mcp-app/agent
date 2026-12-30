@@ -9,6 +9,8 @@ import { pathToFileURL } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 
+import { connectRuntimeControl, type RuntimeControlDescription } from '@src/core/server/runtimeControl.js';
+
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 
 import { createTestProcessEnvironment } from '../../../scripts/test-process-environment.mjs';
@@ -313,16 +315,21 @@ async function restartDuringCall(
   assertHeld: () => void,
   onRefusal?: () => void,
 ) {
+  const control = await connectRuntimeControl(s.directory);
+  if (!control) throw new Error('Missing cooperative owner before restart');
   const restart = observe(
     run(s, ['serve', '--restart', '--drain-timeout', seconds, '--on-drain-timeout', 'abort']),
     ({ code, stdout, stderr }) => `restart exit ${code} (${diagnostic(stdout + stderr)})`,
   );
   let probe = 0;
   try {
-    // CLI preflight can take longer than the drain itself. Only a real refusal establishes a closed gate.
+    // A request admitted during CLI preflight can outlast the entire drain. Wait for the
+    // supervisor to begin closing admission, then require the worker's actual HTTP refusal.
     await eventually(async () => {
       restart.assertPending('drain refusal');
       assertHeld();
+      const description = await control.request<RuntimeControlDescription>('describe');
+      if (description.state !== 'draining') return false;
       const invocation = `probe-${probe++}`;
       const response = await invokeWait(port, invocation, { tool: 'probe/check_admission' });
       if (response.status === 200) return false;
