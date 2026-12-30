@@ -115,6 +115,30 @@ describe('typed local instrumentation privacy', () => {
     }
   });
 
+  it('limits schema timeout diagnostics to known phases and timing facts', () => {
+    expect(
+      normalizeEvent('schema.validation.timeout', {
+        operation: forbidden[0],
+        phase: forbidden[1],
+        queueMs: 4,
+        compileMs: 251,
+        evaluateMs: forbidden[2],
+        schema: forbidden[3],
+        instance: forbidden[4],
+        routeKey: forbidden[5],
+        authorization: forbidden[6],
+      }),
+    ).toEqual({
+      event: 'schema.validation.timeout',
+      message: 'Schema validation deadline reached',
+      operation: 'other',
+      phase: 'other',
+      queueMs: 4,
+      compileMs: 251,
+      dropped_values: 1,
+    });
+  });
+
   it('retains bounded process acquisition facts and rejects arbitrary diagnostic text', () => {
     expect(
       normalizeEvent('processIdentity.acquisition-failed', {

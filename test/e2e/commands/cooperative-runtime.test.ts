@@ -44,6 +44,69 @@ const scopes: Scope[] = [];
 const temporaryDirectories: string[] = [];
 const fixtureChildren = new Set<ChildProcess>();
 const pause = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+const cliTimeout = 25_000;
+
+// Never put untrusted tool output, CLI arguments, credentials or paths in failure diagnostics.
+function diagnostic(output: string): string {
+  const codes = [
+    'schema_evaluation_timeout',
+    'schema_evaluation_unavailable',
+    'schema_input_invalid',
+    'ECONNRESET',
+    'ECONNREFUSED',
+    'ETIMEDOUT',
+    'AbortError',
+    'TimeoutError',
+    'Runtime activated',
+    'Draining',
+    'Fixture tool error',
+    'Unexpected fixture response',
+    'CLI timed out',
+    'Runtime restart aborted at the drain deadline',
+  ];
+  return codes.filter((code) => output.includes(code)).join(', ') || 'no recognized status';
+}
+
+// Read only the tail of isolated logs and emit closed labels and bounded durations.
+function reportSchemaTimeouts(s: Scope, source: 'server' | 'cli' | 'proxy') {
+  const log = path.join(s.directory, 'logs', `${source}.log`);
+  if (!fs.existsSync(log)) return;
+  const file = fs.openSync(log, 'r');
+  try {
+    const tail = Buffer.alloc(32_768);
+    const count = fs.readSync(file, tail, 0, tail.length, Math.max(0, fs.fstatSync(file).size - tail.length));
+    const lines = tail
+      .toString('utf8', 0, count)
+      .split('\n')
+      .filter((line) => line.includes('"event":"schema.validation.timeout"'));
+    for (const line of lines.slice(-3)) {
+      const fields = line.match(
+        /"operation":"(?:compile|evaluate)"|"phase":"(?:queue|compile|evaluate)"|"(?:queue|compile|evaluate)Ms":\d{1,5}\b/g,
+      );
+      console.error('Schema validation timed out', source, fields?.slice(0, 5).join(' '));
+    }
+  } finally {
+    fs.closeSync(file);
+  }
+}
+
+function observe<T>(result: Promise<T>, describe: (value: T) => string) {
+  let outcome: string | undefined;
+  void result.then(
+    (value) => {
+      outcome = describe(value);
+    },
+    (error: unknown) => {
+      outcome = `rejected (${diagnostic(String(error))})`;
+    },
+  );
+  return {
+    result,
+    assertPending(phase: string) {
+      if (outcome !== undefined) throw new Error(`Settled before ${phase}: ${outcome}`);
+    },
+  };
+}
 
 function environment(scope: Scope): Record<string, string | undefined> {
   const env = { ...process.env };
@@ -55,6 +118,25 @@ function environment(scope: Scope): Record<string, string | undefined> {
     env.NODE_OPTIONS = `--import=${pathToFileURL(path.join(fixtures, 'cooperative-inspection-denied.mjs')).href}`;
   else delete env.NODE_OPTIONS; // SEA does not promise support for Node preload injection.
   return createTestProcessEnvironment({}, env);
+}
+
+function createProxy(s: Scope) {
+  return new StdioClientTransport({
+    command: binary ? path.resolve(binary) : process.execPath,
+    args: [
+      ...(binary ? [] : [nodeCli]),
+      'proxy',
+      '--config-dir',
+      s.directory,
+      '--log-file',
+      path.join(s.directory, 'logs', 'proxy.log'),
+    ],
+    cwd: s.directory,
+    env: Object.fromEntries(
+      Object.entries(environment(s)).filter((entry): entry is [string, string] => entry[1] !== undefined),
+    ),
+    stderr: 'pipe',
+  });
 }
 
 function scope(): Scope {
@@ -75,11 +157,7 @@ function hasOwner(s: Scope): boolean {
   return fs.existsSync(path.join(s.directory, 'runtime.owner'));
 }
 
-function run(
-  s: Scope,
-  args: string[],
-  options: { cli?: string; timeout?: number; output?: (text: string) => void } = {},
-): Promise<CliResult> {
+function run(s: Scope, args: string[], options: { cli?: string; timeout?: number } = {}): Promise<CliResult> {
   const useBinary = binary && !options.cli;
   const executable = useBinary ? path.resolve(binary) : process.execPath;
   const prefix = useBinary ? [] : [options.cli ?? nodeCli];
@@ -93,17 +171,15 @@ function run(
     let stderr = '';
     const timer = setTimeout(() => {
       child.kill(); // This exact spawned CLI, never an arbitrary PID from lifecycle metadata.
-      reject(new Error(`CLI timed out: ${args.join(' ')}\n${stdout}\n${stderr}`));
-    }, options.timeout ?? 25000);
+      reject(new Error(`CLI timed out after ${options.timeout ?? cliTimeout}ms (${diagnostic(stdout + stderr)})`));
+    }, options.timeout ?? cliTimeout);
     child.stdout.setEncoding('utf8');
     child.stderr.setEncoding('utf8');
     child.stdout.on('data', (text: string) => {
       stdout += text;
-      options.output?.(text);
     });
     child.stderr.on('data', (text: string) => {
       stderr += text;
-      options.output?.(text);
     });
     child.once('error', (error) => {
       clearTimeout(timer);
@@ -160,40 +236,162 @@ function audit(file: string): Audit[] {
     .map((line) => JSON.parse(line) as Audit);
 }
 
-async function invoke(port: number, invocation: string, delayMs = 0): Promise<Response> {
+async function invoke(
+  port: number,
+  invocation: string,
+  { tool = 'fixture/wait', ...args }: { tool?: string; delayMs?: number; hold?: boolean } = {},
+): Promise<Response> {
   return fetch(`http://127.0.0.1:${port}/api/v1/tool-invocations`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ tool: 'fixture/wait', args: { invocation, delayMs } }),
-    signal: AbortSignal.timeout(12000),
+    body: JSON.stringify({ tool, args: { invocation, ...args } }),
+    signal: AbortSignal.timeout(args.hold ? 40_000 : 12_000),
   });
 }
 
-function configureSlowFixture(s: Scope, initializationGate?: string): string {
+async function invokeWait(port: number, invocation: string, options?: { hold: true } | { tool: string }) {
+  const response = await invoke(port, invocation, options);
+  const body = await response.json();
+  if (response.status === 200) {
+    if (body.result?.isError) throw new Error('Fixture tool error');
+    if (body.result?.content?.[0]?.text !== invocation) throw new Error('Unexpected fixture response');
+  }
+  return {
+    status: response.status,
+    retryable: body.retryable === true,
+    retryAfter: response.headers.get('retry-after'),
+  };
+}
+
+function heldInvocation(journal: string, invocation: string) {
+  const events = () =>
+    audit(journal)
+      .filter((entry) => entry.invocation === invocation)
+      .map((entry) => entry.event);
+  return {
+    arguments: { invocation, hold: true as const },
+    async waitForStart(call: { assertPending(phase: string): void }) {
+      try {
+        await eventually(() => {
+          call.assertPending('fixture start');
+          return events().includes('start');
+        });
+      } catch (error) {
+        const tail = events()
+          .slice(-5)
+          .filter((event) => ['start', 'finish', 'timeout'].includes(event));
+        console.error('Fixture events before start failure', tail);
+        throw error;
+      }
+      expect(events()).toEqual(['start']);
+    },
+    assertHeld() {
+      expect(events()).toEqual(['start']);
+      const probes = audit(journal).filter((entry) => entry.invocation !== invocation);
+      expect(probes.filter((entry) => entry.event === 'start')).toHaveLength(
+        probes.filter((entry) => entry.event === 'finish').length,
+      );
+    },
+    release() {
+      fs.writeFileSync(`${journal}.${encodeURIComponent(invocation)}.release`, 'release');
+    },
+    async waitForFinish() {
+      await eventually(() => events().includes('finish'));
+    },
+    assertCompletedOnce() {
+      expect(events()).toEqual(['start', 'finish']);
+      const starts = audit(journal).filter((entry) => entry.event === 'start');
+      expect(new Set(starts.map((entry) => entry.invocation)).size).toBe(starts.length);
+    },
+  };
+}
+
+async function restartDuringCall(
+  s: Scope,
+  port: number,
+  seconds: string,
+  assertHeld: () => void,
+  onRefusal?: () => void,
+) {
+  const restart = observe(
+    run(s, ['serve', '--restart', '--drain-timeout', seconds, '--on-drain-timeout', 'abort']),
+    ({ code, stdout, stderr }) => `restart exit ${code} (${diagnostic(stdout + stderr)})`,
+  );
+  let probe = 0;
+  try {
+    // CLI preflight can take longer than the drain itself. Only a real refusal establishes a closed gate.
+    await eventually(async () => {
+      restart.assertPending('drain refusal');
+      assertHeld();
+      const invocation = `probe-${probe++}`;
+      const response = await invokeWait(port, invocation, { tool: 'probe/check_admission' });
+      if (response.status === 200) return false;
+      expect(response).toEqual({ status: 503, retryable: true, retryAfter: '1' });
+      expect(audit(path.join(s.directory, 'calls.ndjson')).some((entry) => entry.invocation === invocation)).toBe(
+        false,
+      );
+      return true;
+    }, cliTimeout);
+    assertHeld();
+    onRefusal?.();
+    return await restart.result;
+  } finally {
+    // Settle this owned CLI before scope teardown even when a probe or an assertion fails.
+    await Promise.allSettled([restart.result]);
+  }
+}
+
+async function expectAbortAndResume(s: Scope, port: number, original: Owner, seconds: string, assertHeld: () => void) {
+  const aborted = await restartDuringCall(s, port, seconds, assertHeld);
+  expect(aborted.code).toBeGreaterThan(0);
+  // The CLI presents the fixed public lifecycle message, without private error details.
+  expect(diagnostic(aborted.stdout + aborted.stderr)).toContain('Runtime restart aborted at the drain deadline');
+  expect(owner(s)).toEqual(original);
+  assertHeld();
+  expect((await invokeWait(port, 'after-resume', { tool: 'probe/check_admission' })).status).toBe(200);
+  assertHeld();
+  expect(owner(s)).toEqual(original);
+}
+
+function retryRestart(s: Scope) {
+  // A forced interruption must not pass as successful completion of the retry.
+  return run(s, ['serve', '--restart', '--drain-timeout', '5', '--on-drain-timeout', 'abort']);
+}
+
+async function expectReplacement(s: Scope, port: number, original: Owner, result: CliResult) {
+  expect(result.code, diagnostic(result.stderr + result.stdout)).toBe(0);
+  expect(result.stdout.match(/Runtime activated/g)).toHaveLength(1);
+  expect(owner(s).claimId).not.toBe(original.claimId);
+  expect(runtime(s).ownerClaimId).toBe(owner(s).claimId);
+  await waitForFixture(port);
+  expect((await invokeWait(port, 'after-replacement')).status).toBe(200);
+}
+
+function configureSlowFixture(s: Scope, options: { initializationGate?: string; probe?: boolean } = {}): string {
   const journal = path.join(s.directory, 'calls.ndjson');
+  const server = (args: string[]) => ({
+    type: 'stdio',
+    command: process.execPath,
+    args: [path.join(fixtures, 'cooperative-slow-server.mjs'), journal, ...args],
+  });
   fs.writeFileSync(
     path.join(s.directory, 'mcp.json'),
     JSON.stringify({
       mcpServers: {
-        fixture: {
-          type: 'stdio',
-          command: process.execPath,
-          args: [
-            path.join(fixtures, 'cooperative-slow-server.mjs'),
-            journal,
-            ...(initializationGate ? [initializationGate] : []),
-          ],
-        },
+        fixture: server(options.initializationGate ? [options.initializationGate] : []),
+        // Legacy interaction leases disallow overlapping calls to the same adapter.
+        ...(options.probe ? { probe: server(['--probe']) } : {}),
       },
     }),
   );
   return journal;
 }
 
-async function waitForFixture(port: number): Promise<void> {
+async function waitForFixture(port: number, tools = ['wait']): Promise<void> {
   await eventually(async () => {
     const response = await fetch(`http://127.0.0.1:${port}/api/v1/tools`, { signal: AbortSignal.timeout(2000) });
-    return response.ok && (await response.text()).includes('wait');
+    const listing = await response.text();
+    return response.ok && tools.every((tool) => listing.includes(tool));
   });
 }
 
@@ -221,6 +419,9 @@ afterEach(async () => {
         continue; // Never discard evidence or signal a numeric PID read from metadata.
       }
     }
+    reportSchemaTimeouts(s, 'server');
+    reportSchemaTimeouts(s, 'cli');
+    reportSchemaTimeouts(s, 'proxy');
     if (!binary && fs.existsSync(s.inspectionLog)) {
       const entries = fs
         .readFileSync(s.inspectionLog, 'utf8')
@@ -352,21 +553,15 @@ describe('cooperative runtime real-process lifecycle', () => {
         'contextual/find_symbol',
         '--args',
         '{"name_path_pattern":"ContextFromCli"}',
+        '--log-file',
+        path.join(s.directory, 'logs', 'cli.log'),
         '--format',
         'text',
       ]);
-      expect(result.code, result.stderr + result.stdout).toBe(0);
+      expect(result.code, diagnostic(result.stderr + result.stdout)).toBe(0);
       expect(result.stdout).toContain('ContextFromCli');
       expect(result.stdout).toContain(JSON.stringify(fs.realpathSync(s.directory)).slice(1, -1));
-      const proxy = new StdioClientTransport({
-        command: binary ? path.resolve(binary) : process.execPath,
-        args: [...(binary ? [] : [nodeCli]), 'proxy', '--config-dir', s.directory],
-        cwd: s.directory,
-        env: Object.fromEntries(
-          Object.entries(environment(s)).filter((entry): entry is [string, string] => entry[1] !== undefined),
-        ),
-        stderr: 'pipe',
-      });
+      const proxy = createProxy(s);
       const client = new Client({ name: 'cooperative-proxy-fixture', version: '1.0.0' }, { capabilities: {} });
       try {
         await client.connect(proxy);
@@ -388,49 +583,41 @@ describe('cooperative runtime real-process lifecycle', () => {
 
   it('keeps a canceled backend call in the drain until its real response arrives', { timeout: 55_000 }, async () => {
     const s = scope();
-    const journal = configureSlowFixture(s);
+    const journal = configureSlowFixture(s, { probe: true });
     const port = await freePort();
     await start(s, port);
-    await waitForFixture(port);
+    await waitForFixture(port, ['wait', 'check_admission']);
     const original = owner(s);
-    const proxy = new StdioClientTransport({
-      command: binary ? path.resolve(binary) : process.execPath,
-      args: [...(binary ? [] : [nodeCli]), 'proxy', '--config-dir', s.directory],
-      cwd: s.directory,
-      env: Object.fromEntries(
-        Object.entries(environment(s)).filter((entry): entry is [string, string] => entry[1] !== undefined),
-      ),
-      stderr: 'pipe',
-    });
+    const proxy = createProxy(s);
     const client = new Client({ name: 'cancel-drain-fixture', version: '1.0.0' }, { capabilities: {} });
+    const held = heldInvocation(journal, 'canceled-backend');
+    let stderr = '';
+    proxy.stderr?.on('data', (chunk) => {
+      stderr = (stderr + String(chunk)).slice(-4096);
+    });
     try {
       await client.connect(proxy);
       const tool = (await client.listTools()).tools.find((item) => item.name.endsWith('wait'));
       if (!tool) throw new Error('Slow tool missing');
       const cancellation = new AbortController();
-      const call = client.callTool(
-        { name: tool.name, arguments: { invocation: 'canceled-backend', delayMs: 5000 } },
-        undefined,
-        { signal: cancellation.signal },
+      const call = observe(
+        client.callTool({ name: tool.name, arguments: held.arguments }, undefined, { signal: cancellation.signal }),
+        (value) => (value.isError ? 'proxy tool error' : 'proxy response'),
       );
-      void call.catch(() => undefined);
-      await eventually(() =>
-        audit(journal).some((entry) => entry.invocation === 'canceled-backend' && entry.event === 'start'),
-      );
-      cancellation.abort();
-      await expect(call).rejects.toBeDefined();
-      const restart = await run(s, ['serve', '--restart', '--drain-timeout', '0.3', '--on-drain-timeout', 'abort']);
-      expect(restart.code, restart.stdout + restart.stderr).not.toBe(0);
-      expect(restart.stdout + restart.stderr).toMatch(/aborted|deadline/);
-      expect(owner(s)).toEqual(original);
-      await eventually(() =>
-        audit(journal).some((entry) => entry.invocation === 'canceled-backend' && entry.event === 'finish'),
-      );
-      expect(
-        audit(journal).filter((entry) => entry.invocation === 'canceled-backend' && entry.event === 'start'),
-      ).toHaveLength(1);
-      const retried = await run(s, ['serve', '--restart']);
-      expect(retried.code, retried.stdout + retried.stderr).toBe(0);
+      try {
+        await held.waitForStart(call);
+        cancellation.abort(new Error('cancel held invocation'));
+        await expect(call.result).rejects.toThrow('cancel held invocation');
+        await expectAbortAndResume(s, port, original, '0.3', held.assertHeld);
+      } catch (error) {
+        console.error(`Proxy stderr: ${diagnostic(stderr)}`);
+        throw error;
+      } finally {
+        held.release();
+      }
+      await held.waitForFinish();
+      await expectReplacement(s, port, original, await retryRestart(s));
+      held.assertCompletedOnce();
     } finally {
       await client.close();
     }
@@ -516,17 +703,24 @@ describe('cooperative runtime real-process lifecycle', () => {
   it('activates the listener before a held backend with async loading disabled', { timeout: 55_000 }, async () => {
     const s = scope();
     const gate = path.join(s.directory, 'allow-backend-initialize');
-    const journal = configureSlowFixture(s, gate);
+    const journal = configureSlowFixture(s, { initializationGate: gate });
     const port = await freePort();
     s.managed = true;
+    const launched = performance.now();
+    let activationMs: number | undefined;
     try {
-      const result = await run(
-        s,
-        ['serve', '--background', '--port', String(port), '--host', '127.0.0.1', '--enable-async-loading=false'],
-        { timeout: 10000 },
-      );
-      expect(result.code, result.stderr + result.stdout).toBe(0);
-      expect(result.stdout).toContain('Runtime activated');
+      const result = await run(s, [
+        'serve',
+        '--background',
+        '--port',
+        String(port),
+        '--host',
+        '127.0.0.1',
+        '--enable-async-loading=false',
+      ]);
+      expect(result.code, diagnostic(result.stderr + result.stdout)).toBe(0);
+      expect(result.stdout.includes('Runtime activated')).toBe(true);
+      activationMs = Math.round(performance.now() - launched);
       await eventually(() =>
         audit(journal).some((entry) => entry.invocation === '__initialize__' && entry.event === 'start'),
       );
@@ -534,11 +728,16 @@ describe('cooperative runtime real-process lifecycle', () => {
       const readiness = await fetch(`http://127.0.0.1:${port}/health/mcp`, { signal: AbortSignal.timeout(2000) });
       expect(readiness.status).toBe(202);
       expect((await readiness.json()).summary).toMatchObject({ loading: 1, ready: 0 });
+      expect(audit(journal).map((entry) => entry.event)).toEqual(['start']);
+    } catch (error) {
+      console.error('Listener readiness failed', { activationMs, elapsedMs: Math.round(performance.now() - launched) });
+      throw error;
     } finally {
       fs.writeFileSync(gate, 'release');
     }
     await waitForFixture(port);
-    expect((await invoke(port, 'after-backend-release')).status).toBe(200);
+    expect(audit(journal).map((entry) => entry.event)).toEqual(['start', 'finish']);
+    expect((await invokeWait(port, 'after-backend-release')).status).toBe(200);
   });
 
   it('allows one owner when two independent starts race for the same scope', { timeout: 55_000 }, async () => {
@@ -651,66 +850,63 @@ describe('cooperative runtime real-process lifecycle', () => {
     { timeout: 55_000 },
     async () => {
       const s = scope();
-      const journal = path.join(s.directory, 'calls.ndjson');
-      fs.writeFileSync(
-        path.join(s.directory, 'mcp.json'),
-        JSON.stringify({
-          mcpServers: {
-            fixture: {
-              type: 'stdio',
-              command: process.execPath,
-              args: [path.join(fixtures, 'cooperative-slow-server.mjs'), journal],
-            },
-          },
-        }),
-      );
+      const journal = configureSlowFixture(s, { probe: true });
       const port = await freePort();
       await start(s, port);
-      await eventually(async () => {
-        const response = await fetch(`http://127.0.0.1:${port}/api/v1/tools`, { signal: AbortSignal.timeout(2000) });
-        return response.ok && (await response.text()).includes('wait');
-      });
+      await waitForFixture(port, ['wait', 'check_admission']);
       const attached = await run(s, ['inspect', 'fixture']);
-      expect(attached.code, attached.stderr + attached.stdout).toBe(0);
+      expect(attached.code, diagnostic(attached.stderr + attached.stdout)).toBe(0);
       expect(attached.stdout).toContain('wait');
       const original = owner(s);
-      const slow = invoke(port, 'slow-original', 3500);
-      void slow.catch(() => undefined);
-      await eventually(() =>
-        audit(journal).some((event) => event.invocation === 'slow-original' && event.event === 'start'),
+      const held = heldInvocation(journal, 'slow-original');
+      const slow = observe(
+        invokeWait(port, held.arguments.invocation, { hold: true }),
+        ({ status }) => `REST ${status}`,
       );
-      let preparing = false;
-      const restarting = run(s, ['serve', '--restart', '--drain-timeout', '0.5', '--on-drain-timeout', 'abort'], {
-        output: (text) => {
-          if (text.includes('Draining')) preparing = true;
-        },
-      });
-      void restarting.catch(() => undefined);
-      await eventually(() => preparing);
-      let refused: Response | undefined;
-      for (let attempt = 0; attempt < 12; attempt++) {
-        const response = await invoke(port, `probe-${attempt}`);
-        if (response.status === 503) {
-          refused = response;
-          break;
-        }
-        await pause(20);
+      try {
+        await held.waitForStart(slow);
+        await expectAbortAndResume(s, port, original, '0.5', () => {
+          held.assertHeld();
+          slow.assertPending('backend release');
+        });
+      } finally {
+        held.release();
       }
-      expect(refused?.status).toBe(503);
-      const aborted = await restarting;
-      expect(aborted.code).not.toBe(0);
-      expect(aborted.stderr + aborted.stdout).toMatch(/aborted|deadline/i);
-      expect(owner(s)).toEqual(original);
-      expect((await slow).status).toBe(200);
-      expect((await invoke(port, 'after-resume')).status).toBe(200);
-      const retry = await run(s, ['serve', '--restart']);
-      expect(retry.code, retry.stderr + retry.stdout).toBe(0);
-      expect(owner(s).claimId).not.toBe(original.claimId);
-      const starts = audit(journal).filter((entry) => entry.event === 'start');
-      expect(starts.filter((entry) => entry.invocation === 'slow-original')).toHaveLength(1);
-      expect(new Set(starts.map((entry) => entry.invocation)).size).toBe(starts.length);
+      expect((await slow.result).status).toBe(200);
+      held.assertCompletedOnce();
+      await expectReplacement(s, port, original, await retryRestart(s));
+      held.assertCompletedOnce();
     },
   );
+
+  it('commits when the last active REST call finishes during the drain', { timeout: 55_000 }, async () => {
+    const s = scope();
+    const journal = configureSlowFixture(s, { probe: true });
+    const port = await freePort();
+    await start(s, port);
+    await waitForFixture(port, ['wait', 'check_admission']);
+    const original = owner(s);
+    const held = heldInvocation(journal, 'finish-during-drain');
+    const slow = observe(invokeWait(port, held.arguments.invocation, { hold: true }), ({ status }) => `REST ${status}`);
+    try {
+      await held.waitForStart(slow);
+      const restarted = await restartDuringCall(
+        s,
+        port,
+        '5',
+        () => {
+          held.assertHeld();
+          slow.assertPending('backend release');
+        },
+        held.release,
+      );
+      expect((await slow.result).status).toBe(200);
+      await expectReplacement(s, port, original, restarted);
+      held.assertCompletedOnce();
+    } finally {
+      held.release();
+    }
+  });
 
   it.each([{ policy: [] }, { policy: ['--on-drain-timeout', 'restart'] }])(
     'interrupts unfinished work at the deadline and activates once with %j',
@@ -723,7 +919,7 @@ describe('cooperative runtime real-process lifecycle', () => {
       await waitForFixture(port);
       const previousOwner = owner(s);
       const previousRuntime = runtime(s);
-      const unfinished = invoke(port, 'interrupted-original', 60_000)
+      const unfinished = invoke(port, 'interrupted-original', { delayMs: 60_000 })
         .then(async (response) => ({ status: response.status, body: await response.text() }))
         .catch(() => ({ status: 0, body: '' }));
       await eventually(() =>

@@ -2,6 +2,16 @@ import type { FieldRule } from '../privacy/fields.js';
 
 /** Registered local instrumentation only; backend diagnostics are isolated. */
 export const EVENT_REGISTRY = {
+  'schema.validation.timeout': {
+    message: 'Schema validation deadline reached',
+    fields: {
+      operation: 'schemaOperation',
+      phase: 'schemaTimeoutPhase',
+      queueMs: 'number',
+      compileMs: 'number',
+      evaluateMs: 'number',
+    },
+  },
   'backend.sleep.state.changed': {
     message: 'Backend Sleep state changed',
     fields: {
