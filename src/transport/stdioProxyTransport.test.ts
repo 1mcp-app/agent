@@ -29,6 +29,7 @@ vi.mock('@modelcontextprotocol/client', () => ({
       close: vi.fn().mockResolvedValue(undefined),
       send: vi.fn().mockResolvedValue(undefined),
       setProtocolVersion: vi.fn(),
+      terminateSession: vi.fn().mockResolvedValue(undefined),
       onmessage: undefined,
       onerror: undefined,
       onclose: undefined,
@@ -506,6 +507,259 @@ describe('StdioProxyTransport', () => {
   });
 
   describe('close', () => {
+    async function negotiate(sessionId?: string) {
+      const onClosed = vi.fn().mockResolvedValue(undefined);
+      proxy = new StdioProxyTransport({ serverUrl: 'http://localhost:3050/mcp', onClosed });
+      await proxy.start();
+      const http = proxy['httpTransport'];
+      await proxy['stdioTransport'].onmessage!({
+        jsonrpc: '2.0',
+        method: 'initialize',
+        id: 0,
+        params: { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'legacy', version: '1' } },
+      });
+      Object.assign(http, { sessionId });
+      await http.onmessage!({
+        jsonrpc: '2.0',
+        id: 0,
+        result: { protocolVersion: '2025-11-25', capabilities: {}, serverInfo: { name: 'test', version: '1' } },
+      });
+      return { http, onClosed };
+    }
+
+    it('terminates the negotiated session once before local close and lease release', async () => {
+      const { http, onClosed } = await negotiate('assigned');
+      await Promise.all([proxy.close(), proxy.close()]);
+      expect(http.terminateSession).toHaveBeenCalledOnce();
+      expect(http.terminateSession).toHaveBeenCalledBefore(vi.mocked(http.close));
+      expect(http.close).toHaveBeenCalledBefore(onClosed);
+      expect(onClosed).toHaveBeenCalledOnce();
+    });
+
+    it('does not retire a session when two initialize requests overlap and headers are reordered', async () => {
+      proxy = new StdioProxyTransport({ serverUrl: 'http://localhost:3050/mcp' });
+      await proxy.start();
+      const http = proxy['httpTransport'];
+      const stdio = proxy['stdioTransport'];
+      const params = { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'legacy', version: '1' } };
+      await stdio.onmessage!({ jsonrpc: '2.0', method: 'initialize', id: 1, params });
+      await stdio.onmessage!({ jsonrpc: '2.0', method: 'initialize', id: 2, params });
+      Object.assign(http, { sessionId: 'B' });
+      Object.assign(http, { sessionId: 'A' });
+      const failed = { jsonrpc: '2.0', id: 1, error: { code: -32603, message: 'failed' } } as const;
+      const successful = {
+        jsonrpc: '2.0',
+        id: 2,
+        result: { protocolVersion: '2025-11-25', capabilities: {}, serverInfo: { name: 'test', version: '1' } },
+      } as const;
+      await http.onmessage!(failed);
+      await http.onmessage!(successful);
+      expect(stdio.send).toHaveBeenCalledWith(failed);
+      expect(stdio.send).toHaveBeenCalledWith(successful);
+      await proxy.close();
+      expect(http.terminateSession).not.toHaveBeenCalled();
+    });
+
+    it('does not regain retirement authority after a second initialize on the same transport', async () => {
+      const { http } = await negotiate('assigned');
+      await proxy['stdioTransport'].onmessage!({
+        jsonrpc: '2.0',
+        method: 'initialize',
+        id: 2,
+        params: { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'legacy', version: '1' } },
+      });
+      Object.assign(http, { sessionId: 'another' });
+      await http.onmessage!({
+        jsonrpc: '2.0',
+        id: 2,
+        result: { protocolVersion: '2025-11-25', capabilities: {}, serverInfo: { name: 'test', version: '1' } },
+      });
+      await proxy.close();
+      expect(http.terminateSession).not.toHaveBeenCalled();
+    });
+
+    it('forwards an incomplete initialize result without claiming its session', async () => {
+      proxy = new StdioProxyTransport({ serverUrl: 'http://localhost:3050/mcp' });
+      await proxy.start();
+      const http = proxy['httpTransport'];
+      const stdio = proxy['stdioTransport'];
+      await stdio.onmessage!({
+        jsonrpc: '2.0',
+        method: 'initialize',
+        id: 1,
+        params: { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'legacy', version: '1' } },
+      });
+      Object.assign(http, { sessionId: 'unconfirmed' });
+      const result = { jsonrpc: '2.0', id: 1, result: { protocolVersion: '2025-11-25' } } as const;
+      await http.onmessage!(result);
+      expect(stdio.send).toHaveBeenCalledWith(result);
+      await proxy.close();
+      expect(http.terminateSession).not.toHaveBeenCalled();
+    });
+
+    it('never substitutes the logical context or a different transport session', async () => {
+      const { http } = await negotiate();
+      await proxy.close();
+      expect(http.terminateSession).not.toHaveBeenCalled();
+      const other = await negotiate('assigned');
+      Object.assign(other.http, { sessionId: 'replaced' });
+      await proxy.close();
+      expect(other.http.terminateSession).not.toHaveBeenCalled();
+    });
+
+    it('leaves an unanswered request to server-side expiry even after send resolves', async () => {
+      const { http } = await negotiate('assigned');
+      await proxy['stdioTransport'].onmessage!({ jsonrpc: '2.0', id: 'pending', method: 'tools/list' });
+      await proxy.close();
+      expect(http.terminateSession).not.toHaveBeenCalled();
+      expect(http.close).toHaveBeenCalledOnce();
+    });
+
+    it('drains a reply received after stdin EOF before retiring the session', async () => {
+      const { http } = await negotiate('assigned');
+      const stdio = proxy['stdioTransport'];
+      await stdio.onmessage!({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
+      proxy['onStdinEnd']();
+      expect(http.close).not.toHaveBeenCalled();
+      expect(http.terminateSession).not.toHaveBeenCalled();
+      await http.onmessage!({ jsonrpc: '2.0', id: 1, result: { tools: [] } });
+      expect(stdio.send).toHaveBeenCalledWith(expect.objectContaining({ id: 1 }));
+      expect(http.terminateSession).toHaveBeenCalledOnce();
+      expect(stdio.send).toHaveBeenCalledBefore(vi.mocked(http.terminateSession));
+    });
+
+    it('allows a request already preparing context at EOF to reach HTTP', async () => {
+      const { http } = await negotiate('assigned');
+      let release!: () => void;
+      proxy['options'].createContextProof = () =>
+        new Promise((resolve) => {
+          release = () => resolve(undefined);
+        });
+      const forwarding = proxy['stdioTransport'].onmessage!({ jsonrpc: '2.0', id: 3, method: 'tools/list' });
+      proxy['onStdinEnd']();
+      release();
+      await forwarding;
+      expect(http.send).toHaveBeenCalledTimes(2);
+      await http.onmessage!({ jsonrpc: '2.0', id: 3, result: { tools: [] } });
+      expect(http.terminateSession).toHaveBeenCalledOnce();
+    });
+
+    it('bounds EOF waiting without deleting an unanswered session', async () => {
+      const { http } = await negotiate('assigned');
+      await proxy['stdioTransport'].onmessage!({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
+      vi.useFakeTimers();
+      try {
+        proxy['onStdinEnd']();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(http.close).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(599);
+        expect(http.close).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(1);
+        expect(http.close).toHaveBeenCalledOnce();
+        expect(http.terminateSession).not.toHaveBeenCalled();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('keeps opposite directions independent when the client and server reuse the same ID', async () => {
+      const { http } = await negotiate('assigned');
+      await proxy['stdioTransport'].onmessage!({ jsonrpc: '2.0', id: 4, method: 'tools/list' });
+      await http.onmessage!({ jsonrpc: '2.0', id: 4, method: 'roots/list' });
+      await http.onmessage!({ jsonrpc: '2.0', id: 4, result: { tools: [] } });
+      await proxy.close();
+      expect(http.terminateSession).not.toHaveBeenCalled();
+    });
+
+    it('does not retire while forwarding a reply to an upstream request', async () => {
+      const { http } = await negotiate('assigned');
+      await http.onmessage!({ jsonrpc: '2.0', id: 'check', method: 'ping' });
+      let finish!: () => void;
+      const sent = new Promise<void>((resolve) => {
+        finish = resolve;
+      });
+      vi.mocked(http.send).mockReturnValueOnce(sent);
+      const forwarding = proxy['stdioTransport'].onmessage!({ jsonrpc: '2.0', id: 'check', result: {} });
+      await vi.waitFor(() => expect(http.send).toHaveBeenCalledTimes(2));
+      await proxy.close();
+      finish();
+      await forwarding;
+      expect(http.terminateSession).not.toHaveBeenCalled();
+    });
+
+    it('can retire once an error reply to an upstream request has been forwarded', async () => {
+      const { http } = await negotiate('assigned');
+      await http.onmessage!({ jsonrpc: '2.0', id: 0, method: 'roots/list' });
+      await proxy['stdioTransport'].onmessage!({
+        jsonrpc: '2.0',
+        id: 0,
+        error: { code: -32601, message: 'unavailable' },
+      });
+      await proxy.close();
+      expect(http.terminateSession).toHaveBeenCalledOnce();
+    });
+
+    it('retires after an error reply, including when the client reuses its initialize ID', async () => {
+      const { http } = await negotiate('assigned');
+      await proxy['stdioTransport'].onmessage!({ jsonrpc: '2.0', id: 0, method: 'tools/list' });
+      await http.onmessage!({ jsonrpc: '2.0', id: 0, error: { code: -32601, message: 'unavailable' } });
+      await proxy.close();
+      expect(http.terminateSession).toHaveBeenCalledOnce();
+    });
+
+    it('does not infer ownership from a session header before initialization succeeds', async () => {
+      proxy = new StdioProxyTransport({ serverUrl: 'http://localhost:3050/mcp' });
+      await proxy.start();
+      const http = proxy['httpTransport'];
+      await proxy['stdioTransport'].onmessage!({
+        jsonrpc: '2.0',
+        method: 'initialize',
+        id: 7,
+        params: { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'client', version: '1' } },
+      });
+      Object.assign(http, { sessionId: 'unconfirmed' });
+      await http.onmessage!({ jsonrpc: '2.0', id: 7, error: { code: -32603, message: 'failed' } });
+      await proxy.close();
+      expect(http.terminateSession).not.toHaveBeenCalled();
+    });
+
+    it('falls back to expiry for ambiguous outstanding IDs', async () => {
+      const { http } = await negotiate('assigned');
+      const list = { jsonrpc: '2.0', id: 7, method: 'tools/list' } as const;
+      await proxy['stdioTransport'].onmessage!(list);
+      await proxy['stdioTransport'].onmessage!(list);
+      await http.onmessage!({ jsonrpc: '2.0', id: 7, result: { tools: [] } });
+      await proxy.close();
+      expect(http.terminateSession).not.toHaveBeenCalled();
+    });
+
+    it('closes both hops after a rejected termination without retrying it', async () => {
+      const { http, onClosed } = await negotiate('assigned');
+      vi.mocked(http.terminateSession).mockRejectedValueOnce(new Error('unavailable'));
+      await proxy.close();
+      expect(http.terminateSession).toHaveBeenCalledOnce();
+      expect(http.close).toHaveBeenCalledOnce();
+      expect(proxy['stdioTransport'].close).toHaveBeenCalledOnce();
+      expect(onClosed).toHaveBeenCalledOnce();
+    });
+
+    it('bounds an unresponsive termination before closing the HTTP hop', async () => {
+      const { http, onClosed } = await negotiate('assigned');
+      vi.useFakeTimers();
+      try {
+        vi.mocked(http.terminateSession).mockReturnValueOnce(new Promise(() => {}));
+        const closing = proxy.close();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(http.close).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(http.close).toHaveBeenCalledOnce();
+        await closing;
+        expect(onClosed).toHaveBeenCalledOnce();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
     it('releases caller authority only after both hops close, once', async () => {
       const onClosed = vi.fn().mockResolvedValue(undefined);
       proxy = new StdioProxyTransport({ serverUrl: 'http://localhost:3050/mcp', onClosed });

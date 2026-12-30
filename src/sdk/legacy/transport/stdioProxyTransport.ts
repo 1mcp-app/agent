@@ -13,7 +13,7 @@ import logger from '@src/logger/logger.js';
 import { injectTraceContext, stripBaggage, withMcpTraceContext } from '@src/observability/tracing/context.js';
 import { toProtocolJSONRPCMessage } from '@src/sdk/contracts/index.js';
 import { StdioServerTransport } from '@src/sdk/legacy/server/stdio.js';
-import { JSONRPCMessage } from '@src/sdk/legacy/types.js';
+import { InitializeResultSchema, JSONRPCMessage } from '@src/sdk/legacy/types.js';
 import { createSseWireLimitedFetch, registerSseWireLimitOwner } from '@src/transport/sseWireLimit.js';
 import type { ClientInfo, ContextData } from '@src/types/context.js';
 import { ClientInfoExtractor } from '@src/utils/client/clientInfoExtractor.js';
@@ -21,6 +21,9 @@ import { ClientInfoExtractor } from '@src/utils/client/clientInfoExtractor.js';
 import { z } from 'zod';
 
 const modernClientInfoSchema = z.object({ name: z.string(), version: z.string(), title: z.unknown().optional() });
+const SESSION_TERMINATION_TIMEOUT_MS = 750;
+const EOF_DRAIN_TIMEOUT_MS = 600;
+const MAX_TRACKED_REQUESTS = 1024;
 
 /**
  * STDIO Proxy Transport Options
@@ -67,6 +70,35 @@ export class StdioProxyTransport {
   private serverUrl: URL;
   private downstreamPin?: ProtocolEraPin;
   private legacyInitializeRequestId?: string | number;
+  private legacyInitializeSeen = false;
+  private legacyInitializeAmbiguous = false;
+  private negotiatedSessionId?: string;
+  // Each JSON-RPC peer chooses IDs independently.
+  private readonly pendingRequests = {
+    fromClient: new Set<string | number>(),
+    fromServer: new Set<string | number>(),
+    ambiguous: false,
+  };
+  private forwarding = 0;
+  private drainTimer?: ReturnType<typeof setTimeout>;
+  private readonly finishInput = () => {
+    void this.close().catch(() => logger.error('stdioProxyTransport.error.closing.stdio.proxy.7c69038d'));
+  };
+  private readonly onStdinEnd = () => {
+    // EOF ends input only. Give accepted frames and their replies time to drain.
+    if (this.isIdle()) return this.finishInput();
+    this.drainTimer = setTimeout(this.finishInput, EOF_DRAIN_TIMEOUT_MS);
+  };
+
+  private isIdle(): boolean {
+    const { fromClient, fromServer, ambiguous } = this.pendingRequests;
+    return !ambiguous && !fromClient.size && !fromServer.size && this.forwarding === 0;
+  }
+
+  private finishForwarding(): void {
+    this.forwarding--;
+    if (this.drainTimer && this.isIdle()) this.finishInput();
+  }
   private readonly connectionTimestamp: string;
 
   constructor(private options: StdioProxyTransportOptions) {
@@ -125,12 +157,16 @@ export class StdioProxyTransport {
       // Start HTTP transport connection
       this.httpStarted = true;
       await this.httpTransport.start();
+      if (this.closePromise) return this.closePromise;
 
       logger.info('stdioProxyTransport.connected.to.1mcp.http.server.a68b24a9');
 
       // Start STDIO transport
       this.stdioStarted = true;
+      // The legacy stdio SDK handles data and errors but does not close on EOF.
+      process.stdin.once('end', this.onStdinEnd);
       await this.stdioTransport.start();
+      if (this.closePromise) return this.closePromise;
       this.isConnected = true;
 
       logger.info('stdioProxyTransport.stdio.proxy.started.successfully.a07d7f6c');
@@ -149,6 +185,7 @@ export class StdioProxyTransport {
     // Forward messages from HTTP server to STDIO client
     this.httpTransport.onmessage = async (message: JSONRPCMessage) =>
       withMcpTraceContext('params' in message ? message.params : undefined, async () => {
+        this.forwarding++;
         try {
           this.observeUpstreamFrame(message);
           if ('result' in message) message = { ...message, result: stripBaggage(message.result) };
@@ -159,6 +196,8 @@ export class StdioProxyTransport {
         } catch (error) {
           logger.error('stdioProxyTransport.error.forwarding.http.message.to.stdio.8ee2e23a', { error });
           if (this.isProtocolFailure(error)) await this.failProtocolFrame(message, error);
+        } finally {
+          this.finishForwarding();
         }
       });
 
@@ -181,8 +220,10 @@ export class StdioProxyTransport {
     // Forward messages from STDIO client to HTTP server
     this.stdioTransport.onmessage = async (message: JSONRPCMessage) =>
       withMcpTraceContext('params' in message ? message.params : undefined, async () => {
+        this.forwarding++;
         try {
           this.classifyDownstreamFrame(message);
+          this.trackRequest(message, 'fromClient');
           if ('result' in message) message = { ...message, result: stripBaggage(message.result) };
           // Capture client facts once for the logical proxy session.
           if (!this.initializeIntercepted) {
@@ -211,10 +252,17 @@ export class StdioProxyTransport {
           );
 
           // Forward to HTTP server
+          if (this.closePromise) return;
           await this.httpTransport.send(enhancedMessage as never);
+          // An upstream request stays outstanding until HTTP accepts the reply.
+          if (!('method' in message) && 'id' in message && message.id != null) {
+            this.pendingRequests.fromServer.delete(message.id);
+          }
         } catch (error) {
           logger.error('stdioProxyTransport.error.forwarding.stdio.message.to.http.a4e22130', { error });
           if (this.isProtocolFailure(error)) await this.failProtocolFrame(message, error);
+        } finally {
+          this.finishForwarding();
         }
       });
 
@@ -246,6 +294,13 @@ export class StdioProxyTransport {
     let evidence: { syntax: 'legacy' | 'modern'; revision: unknown };
     if (message.method === 'initialize') {
       evidence = { syntax: 'legacy', revision: record?.protocolVersion };
+      // The SDK exposes a mutable session ID, not a request-scoped response header.
+      // A second initialize makes ownership uncertain for the rest of this transport.
+      if (this.legacyInitializeSeen) {
+        this.legacyInitializeAmbiguous = true;
+        this.negotiatedSessionId = undefined;
+      }
+      this.legacyInitializeSeen = true;
       this.legacyInitializeRequestId = 'id' in message ? message.id : undefined;
     } else if (modernRevision !== undefined) {
       evidence = { syntax: 'modern', revision: modernRevision };
@@ -289,10 +344,30 @@ export class StdioProxyTransport {
     };
   }
 
-  private observeUpstreamFrame(message: JSONRPCMessage): void {
-    if (this.downstreamPin?.era !== 'legacy' || !('id' in message) || message.id !== this.legacyInitializeRequestId) {
+  private trackRequest(message: JSONRPCMessage, origin: 'fromClient' | 'fromServer'): void {
+    if (!('method' in message) || !('id' in message)) return;
+    const pending = this.pendingRequests;
+    if (pending.ambiguous) return;
+    // Ambiguous IDs or excess outstanding work must fall back to server expiry.
+    const oversized = typeof message.id === 'string' && message.id.length > 1024;
+    const atCapacity = pending.fromClient.size + pending.fromServer.size >= MAX_TRACKED_REQUESTS;
+    if (oversized || pending[origin].has(message.id) || atCapacity) {
+      pending.ambiguous = true;
+      pending.fromClient.clear();
+      pending.fromServer.clear();
       return;
     }
+    pending[origin].add(message.id);
+  }
+
+  private observeUpstreamFrame(message: JSONRPCMessage): void {
+    if ('method' in message) return this.trackRequest(message, 'fromServer');
+    if (!('id' in message)) return;
+    if (typeof message.id !== 'number' && typeof message.id !== 'string') return;
+    // HTTP send can resolve when an SSE response starts, before the request completes.
+    this.pendingRequests.fromClient.delete(message.id);
+    if (this.downstreamPin?.era !== 'legacy' || message.id !== this.legacyInitializeRequestId) return;
+    this.legacyInitializeRequestId = undefined;
     if (!('result' in message)) return;
     const result = message.result;
     const revision =
@@ -307,6 +382,10 @@ export class StdioProxyTransport {
     }
     this.downstreamPin = classified.value;
     this.httpTransport.setProtocolVersion(classified.value.revision);
+    // Keep existing forwarding and version handling; only a complete result proves ownership.
+    if (!this.legacyInitializeAmbiguous && InitializeResultSchema.safeParse(result).success) {
+      this.negotiatedSessionId = this.httpTransport.sessionId;
+    }
   }
 
   private isProtocolFailure(error: unknown): error is GatewayFailure {
@@ -441,21 +520,40 @@ export class StdioProxyTransport {
     return message;
   }
 
-  /**
-   * Close the proxy transport
-   */
+  private async retireSession(): Promise<void> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, SESSION_TERMINATION_TIMEOUT_MS);
+    });
+    try {
+      await Promise.race([this.httpTransport.terminateSession(), deadline]);
+    } catch {
+      // Best effort. Expiry remains the fallback if the server refuses termination.
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   async close(): Promise<void> {
     if (this.closePromise) return this.closePromise;
     if (!this.httpStarted && !this.stdioStarted && !this.isConnected) return;
 
     this.isConnected = false;
     this.closePromise = (async () => {
+      process.stdin.off('end', this.onStdinEnd);
+      clearTimeout(this.drainTimer);
+      this.drainTimer = undefined;
       this.httpTransport.onmessage = undefined;
       this.httpTransport.onerror = undefined;
       this.httpTransport.onclose = undefined;
       this.stdioTransport.onmessage = undefined;
       this.stdioTransport.onerror = undefined;
       this.stdioTransport.onclose = undefined;
+
+      // This transport starts unseeded. Only retire its own negotiated legacy
+      // session, never a logical context ID. Closing HTTP aborts a stalled DELETE.
+      const ownsSession = this.negotiatedSessionId && this.httpTransport.sessionId === this.negotiatedSessionId;
+      if (ownsSession && this.isIdle()) await this.retireSession();
 
       const closers: Array<Promise<void>> = [];
       if (this.httpStarted) closers.push(this.httpTransport.close());

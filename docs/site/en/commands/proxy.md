@@ -43,6 +43,8 @@ It connects a local stdio transport to a running `1mcp serve` HTTP runtime. In p
 
 The runtime still lives in `serve`. `proxy` does not replace it.
 
+When the client closes stdin, the proxy allows up to 600 ms for accepted work and replies to drain before closing both transports. Replies that arrive after this cutoff may not reach the client. The proxy attempts to retire only a confirmed, idle legacy HTTP session; overlapping or repeated initialization, incomplete initialization results, and outstanding work leave cleanup to server-side expiry.
+
 ## Auto-Discovery
 
 `proxy` can discover a running runtime in these ways:
