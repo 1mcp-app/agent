@@ -146,7 +146,7 @@ export function registerCompletionHandlers(
     withErrorHandling(withInboundProjectAdmission(inboundConn, work), message);
   getLegacyInboundServer(inboundConn).setRequestHandler(
     CompleteRequestSchema,
-    handle(async (request) => {
+    handle(async (request, extra) => {
       const ref = request.params.ref;
       const prompt = ref.type === 'ref/prompt';
       const snapshot = await acquireRuntimeCapabilityCatalog(
@@ -157,18 +157,24 @@ export function registerCompletionHandlers(
           getRequestSession(inboundConn),
           prompt ? 'prompts' : 'resources',
         ),
+        { signal: extra?.signal },
       );
       const identity = prompt ? ref.name : ref.uri;
       const route =
         snapshot.resolve(prompt ? 'prompts' : 'resourceTemplates', identity) ??
         (!prompt ? snapshot.resolve('resources', identity) : undefined);
       if (!route?.connection) throw new Error(`Unknown completion reference: ${identity}`);
-      return requestLegacyOutbound(route.connection, 'completion/complete', {
-        ...request.params,
-        ref: prompt
-          ? { ...ref, name: route.entry.route.upstreamIdentity }
-          : { ...ref, uri: route.entry.route.upstreamIdentity },
-      });
+      return requestLegacyOutbound(
+        route.connection,
+        'completion/complete',
+        {
+          ...request.params,
+          ref: prompt
+            ? { ...ref, name: route.entry.route.upstreamIdentity }
+            : { ...ref, uri: route.entry.route.upstreamIdentity },
+        },
+        extra?.signal,
+      );
     }, 'Error handling completion'),
   );
 }

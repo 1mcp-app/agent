@@ -35,7 +35,7 @@ import {
 } from '@src/utils/core/resourceUris.js';
 
 import express from 'express';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 
 import { capabilities, prompt, resource, results, template, tool } from './fixtures/capabilityCatalog.js';
@@ -62,6 +62,71 @@ async function closeHttp(server: HttpServer): Promise<void> {
 }
 
 describe('capability catalog with real SDK peers', () => {
+  it.each(['prompts/list', 'completion/complete'])('cancels a completion during upstream %s', async (stage) => {
+    const backendCapabilities = { prompts: {}, completions: {} };
+    const backend = new LegacyServer({ name: 'fixture', version: '1' }, { capabilities: backendCapabilities });
+    const [outbound, provider] = InMemoryTransport.createLinkedPair();
+    const upstream = new ClientFactory().createClient(outbound, {});
+    const client = new LegacyClient({ name: 'inbound', version: '1' });
+    const [inbound, aggregate] = InMemoryTransport.createLinkedPair();
+    let blocked: AbortSignal | undefined;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const observed: string[] = [];
+    for (const schema of [ListPromptsRequestSchema, CompleteRequestSchema]) {
+      backend.setRequestHandler(schema, async (request, { signal }) => {
+        observed.push(request.method);
+        if (request.method === stage && !blocked) {
+          blocked = signal;
+          await gate;
+        }
+        return results[request.method];
+      });
+    }
+    try {
+      await backend.connect(provider);
+      await upstream.connect(outbound);
+      const connection = createLegacyOutboundConnection({
+        name: 'fixture',
+        client: upstream,
+        transport: outbound,
+        status: ClientStatus.Connected,
+        capabilities: backendCapabilities,
+      });
+      const manager = ServerManager.getOrCreateInstance(
+        { name: 'aggregate', version: '1' },
+        { capabilities: { ...capabilities, logging: {} } },
+        new Map([['fixture', connection]]),
+        {},
+      );
+      await manager.connectTransport(aggregate, 'fixture-inbound', {});
+      await client.connect(inbound);
+      const params = {
+        ref: { type: 'ref/prompt' as const, name: buildUri('fixture', prompt.name, MCP_URI_SEPARATOR) },
+        argument: { name: 'topic', value: 't' },
+      };
+      const controller = new AbortController();
+      const pending = client.complete(params, { signal: controller.signal });
+      await vi.waitFor(() => expect(blocked).toBeDefined(), { timeout: 5000 });
+      controller.abort();
+      await expect(pending).rejects.toThrow();
+      await vi.waitFor(() => expect(blocked?.aborted).toBe(true), { timeout: 5000 });
+      release();
+      await expect(client.complete(params)).resolves.toMatchObject(results['completion/complete']);
+      expect(observed.filter((method) => method === 'completion/complete')).toHaveLength(
+        stage === 'prompts/list' ? 1 : 2,
+      );
+    } finally {
+      release();
+      await client.close();
+      await ServerManager.resetInstance();
+      await upstream.close();
+      await backend.close();
+    }
+  });
+
   it.each([
     ['legacy', 'legacy', false],
     ['legacy', 'modern', false],

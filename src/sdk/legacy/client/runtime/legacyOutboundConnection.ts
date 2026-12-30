@@ -143,9 +143,11 @@ export function requestLegacyOutbound<T>(
   connection: LegacyOutboundConnection,
   method: string,
   params?: unknown,
+  signal?: AbortSignal,
 ): Promise<T> {
   const transport = getLegacyTransport(connection);
   return requestLegacyAdapter<T>(connection.adapter, method, params === undefined ? undefined : toJsonValue(params), {
     timeoutMs: connection.requestTimeoutMs ?? transport.requestTimeout ?? transport.timeout,
+    signal,
   });
 }
