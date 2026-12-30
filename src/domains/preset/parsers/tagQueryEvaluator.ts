@@ -3,6 +3,7 @@
  * Supports three-state tag selection: empty, selected, not selected
  */
 import { TagQuery } from '@src/domains/preset/types/presetTypes.js';
+import { normalizeTag } from '@src/utils/validation/sanitization.js';
 
 /**
  * Validation result for tag queries
@@ -26,9 +27,15 @@ export interface TagSelection {
   servers: string[]; // Servers that have this tag
 }
 
+function hasTag(serverTags: string[], tag: string): boolean {
+  const normalizedTag = normalizeTag(tag);
+  return serverTags.some((serverTag) => normalizeTag(serverTag) === normalizedTag);
+}
+
 export class TagQueryEvaluator {
   /**
-   * Evaluate a JSON tag query against a set of server tags
+   * Evaluate a JSON tag query against a set of server tags.
+   * Tags are compared after normalization, as in the other tag filters.
    */
   public static evaluate(query: TagQuery, serverTags: string[]): boolean {
     if (!query || typeof query !== 'object') {
@@ -37,7 +44,7 @@ export class TagQueryEvaluator {
 
     // Handle simple tag match
     if (query.tag) {
-      return serverTags.includes(query.tag);
+      return hasTag(serverTags, query.tag);
     }
 
     // Handle $or operator
@@ -57,7 +64,7 @@ export class TagQueryEvaluator {
 
     // Handle $in operator
     if (query.$in && Array.isArray(query.$in)) {
-      return query.$in.some((tag) => serverTags.includes(tag));
+      return query.$in.some((tag) => hasTag(serverTags, tag));
     }
 
     // Handle complex nested queries
@@ -76,11 +83,11 @@ export class TagQueryEvaluator {
       if (typeof value === 'object' && value !== null) {
         const fieldObj = value as Record<string, unknown>;
         if (fieldObj.$in && Array.isArray(fieldObj.$in)) {
-          return fieldObj.$in.some((tag): tag is string => typeof tag === 'string' && serverTags.includes(tag));
+          return fieldObj.$in.some((tag): tag is string => typeof tag === 'string' && hasTag(serverTags, tag));
         }
 
         if (fieldObj.$not && typeof fieldObj.$not === 'string') {
-          const fieldMatch = key === 'tag' ? serverTags.includes(fieldObj.$not) : false; // For now, only support 'tag' field
+          const fieldMatch = key === 'tag' ? hasTag(serverTags, fieldObj.$not) : false; // For now, only support 'tag' field
           return !fieldMatch;
         }
       }
