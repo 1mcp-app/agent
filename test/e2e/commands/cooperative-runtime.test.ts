@@ -321,24 +321,21 @@ async function restartDuringCall(
     run(s, ['serve', '--restart', '--drain-timeout', seconds, '--on-drain-timeout', 'abort']),
     ({ code, stdout, stderr }) => `restart exit ${code} (${diagnostic(stdout + stderr)})`,
   );
-  let probe = 0;
   try {
-    // A request admitted during CLI preflight can outlast the entire drain. Wait for the
-    // supervisor to begin closing admission, then require the worker's actual HTTP refusal.
+    // The supervisor reports draining before the close IPC reaches the worker. An admitted
+    // request can outlast the whole drain, so send a single probe after confirmed closure.
     await eventually(async () => {
       restart.assertPending('drain refusal');
       assertHeld();
       const description = await control.request<RuntimeControlDescription>('describe');
       if (description.state !== 'draining') return false;
-      const invocation = `probe-${probe++}`;
-      const response = await invokeWait(port, invocation, { tool: 'probe/check_admission' });
-      if (response.status === 200) return false;
-      expect(response).toEqual({ status: 503, retryable: true, retryAfter: '1' });
-      expect(audit(path.join(s.directory, 'calls.ndjson')).some((entry) => entry.invocation === invocation)).toBe(
-        false,
-      );
-      return true;
+      return description.workerAdmissionClosed === true;
     }, cliTimeout);
+    const response = await invokeWait(port, 'probe-draining', { tool: 'probe/check_admission' });
+    expect(response).toEqual({ status: 503, retryable: true, retryAfter: '1' });
+    expect(audit(path.join(s.directory, 'calls.ndjson')).some((entry) => entry.invocation === 'probe-draining')).toBe(
+      false,
+    );
     assertHeld();
     onRefusal?.();
     return await restart.result;

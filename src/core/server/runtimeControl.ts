@@ -48,6 +48,8 @@ export interface RuntimeControlDescription {
   digest: string;
   supervisorPid: number;
   state: string;
+  /** Present during a live worker drain on supervisors that report the worker acknowledgement. */
+  workerAdmissionClosed?: boolean;
 }
 const descriptionSchema = z
   .object({
@@ -70,6 +72,7 @@ const descriptionSchema = z
     digest: z.string(),
     supervisorPid: z.number().int().positive(),
     state: z.string(),
+    workerAdmissionClosed: z.boolean().optional(),
   })
   .passthrough();
 export type RuntimeControlHandler = (

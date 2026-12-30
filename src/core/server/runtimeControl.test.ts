@@ -42,6 +42,28 @@ afterEach(async () => {
 });
 
 describe('authenticated runtime control', () => {
+  it('accepts older descriptions and requires a boolean for worker admission evidence', async () => {
+    const description = {
+      runtime: null,
+      runtimeScopeId: 'fixture',
+      version: '1',
+      digest: 'digest',
+      supervisorPid: process.pid,
+      state: 'draining',
+    };
+    const handler = vi
+      .fn()
+      .mockReturnValueOnce(description)
+      .mockReturnValueOnce({ ...description, workerAdmissionClosed: true })
+      .mockReturnValueOnce({ ...description, workerAdmissionClosed: 'true' });
+    const server = await startRuntimeControl(dir, claimId, handler);
+    closers.push(server.close);
+    const client = await connectRuntimeControl(dir);
+    await expect(client!.request('describe')).resolves.toEqual(description);
+    await expect(client!.request('describe')).resolves.toMatchObject({ workerAdmissionClosed: true });
+    await expect(client!.request('describe')).rejects.toThrow('workerAdmissionClosed');
+  });
+
   it('authenticates requests and responses without process inspection or transmitting the credential', async () => {
     const kill = vi.spyOn(process, 'kill').mockImplementation(() => {
       throw new Error('inspection denied');

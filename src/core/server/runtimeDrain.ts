@@ -137,6 +137,11 @@ export class RuntimeReplacementDrain {
 
   constructor(private readonly ports: ReplacementDrainPorts) {}
 
+  /** Preparing a replacement does not itself prove that the worker has stopped admitting requests. */
+  get admissionConfirmedClosed(): boolean {
+    return this.snapshot?.closed === true;
+  }
+
   async prepare(operationId: string, digest: string, timeoutMs = 30_000): Promise<ReplacementDrainStatus> {
     if (!operationId || !digest || !Number.isSafeInteger(timeoutMs) || timeoutMs <= 0) {
       throw new Error('Invalid replacement preparation');
