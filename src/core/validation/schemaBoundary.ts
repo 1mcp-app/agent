@@ -2,6 +2,8 @@ import { createHash } from 'node:crypto';
 import { availableParallelism } from 'node:os';
 import { Worker } from 'node:worker_threads';
 
+import logger from '@src/logger/logger.js';
+
 import { captureJson, SCHEMA_LIMITS, SchemaBoundaryError, type SchemaFailureCode } from './schemaPolicy.js';
 
 export { SCHEMA_LIMITS, SchemaBoundaryError } from './schemaPolicy.js';
@@ -25,6 +27,9 @@ export interface SchemaVerdict {
 }
 interface Job {
   id: number;
+  queuedAt: number;
+  dispatchedAt?: number;
+  compiledAt?: number;
   contract: SchemaContract;
   instance?: unknown;
   operation: 'compile' | 'evaluate';
@@ -43,8 +48,31 @@ interface Slot {
 /** Bound on remembered compile verdicts; each entry is a short key, not a validator. */
 const COMPILED_SCHEMA_ENTRIES = 4096;
 
+// Report coordinator observations only. An evaluate job can time out compiling on a cold worker.
+function reportTimeout(job: Job, now: number): void {
+  const elapsed = (start: number, end: number) => Math.min(60_000, Math.round(end - start));
+  const { operation, queuedAt, dispatchedAt, compiledAt } = job;
+  const queueMs = elapsed(queuedAt, dispatchedAt ?? now);
+  if (dispatchedAt === undefined) {
+    logger.warn('schema.validation.timeout', { operation, phase: 'queue', queueMs });
+    return;
+  }
+  const compileMs = elapsed(dispatchedAt, compiledAt ?? now);
+  if (compiledAt === undefined) {
+    logger.warn('schema.validation.timeout', { operation, phase: 'compile', queueMs, compileMs });
+    return;
+  }
+  logger.warn('schema.validation.timeout', {
+    operation,
+    phase: 'evaluate',
+    queueMs,
+    compileMs,
+    evaluateMs: elapsed(compiledAt, now),
+  });
+}
+
 /**
- * Fixed workers and a single bounded FIFO. No affinity or replicated validator cache:
+ * Bounded worker pool and a single bounded FIFO. No affinity or replicated validator cache:
  * the coordinator only remembers which schemas already compiled, never validators.
  */
 export class SchemaBoundary {
@@ -138,8 +166,17 @@ export class SchemaBoundary {
     if (this.closing || signal?.aborted || this.queue.length >= SCHEMA_LIMITS.queue)
       return Promise.reject(new SchemaBoundaryError('schema_evaluation_unavailable', true));
     return new Promise((resolve, reject) => {
-      const job: Job = { id: ++this.nextId, contract, operation, instance, resolve, reject, signal };
-      job.abort = () => {
+      const job: Job = {
+        id: ++this.nextId,
+        queuedAt: performance.now(),
+        contract,
+        operation,
+        instance,
+        resolve,
+        reject,
+        signal,
+      };
+      const abort = () => {
         const slot = [...this.slots].find((item) => item.job === job);
         if (slot) this.remove(slot, 'schema_evaluation_unavailable');
         else {
@@ -148,17 +185,27 @@ export class SchemaBoundary {
           this.finish(job, 'schema_evaluation_unavailable');
         }
       };
-      signal?.addEventListener('abort', job.abort, { once: true });
+      job.abort = abort;
+      signal?.addEventListener('abort', abort, { once: true });
       // Queue waiting is bounded independently of hostile worker execution.
-      job.timer = setTimeout(job.abort, SCHEMA_LIMITS.readyMs);
+      job.timer = setTimeout(() => {
+        const now = performance.now();
+        abort();
+        reportTimeout(job, now);
+      }, SCHEMA_LIMITS.readyMs);
       this.queue.push(job);
       this.schedule();
     });
   }
   private schedule(): void {
-    if (!this.closing && this.queue.length && this.slots.size + this.terminations.size < this.workerCount) {
+    if (this.closing || !this.queue.length) return;
+    // Starting workers already cover queued demand. Racing every worker for one admission
+    // can send its subsequent evaluation to a different, cold validator cache.
+    const busy = [...this.slots].filter((slot) => slot.job).length;
+    const target = Math.min(this.workerCount - this.terminations.size, busy + this.queue.length);
+    if (this.slots.size < target) {
       if (Date.now() >= this.replacementAfter)
-        while (this.slots.size + this.terminations.size < this.workerCount) {
+        while (this.slots.size < target) {
           try {
             this.spawn();
           } catch {
@@ -187,7 +234,8 @@ export class SchemaBoundary {
       clearTimeout(job.timer);
       slot.job = job;
       slot.worker.ref();
-      job.timer = setTimeout(() => this.remove(slot, 'schema_evaluation_timeout'), SCHEMA_LIMITS.compileMs);
+      job.dispatchedAt = performance.now();
+      job.timer = setTimeout(() => this.timeout(slot, job), SCHEMA_LIMITS.compileMs);
       try {
         slot.worker.postMessage({
           id: job.id,
@@ -230,7 +278,8 @@ export class SchemaBoundary {
         if (!job || message.id !== job.id) return;
         if (message.compiled) {
           clearTimeout(job.timer);
-          job.timer = setTimeout(() => this.remove(slot, 'schema_evaluation_timeout'), SCHEMA_LIMITS.evaluateMs);
+          job.compiledAt = performance.now();
+          job.timer = setTimeout(() => this.timeout(slot, job), SCHEMA_LIMITS.evaluateMs);
           return;
         }
         slot.job = undefined;
@@ -264,6 +313,11 @@ export class SchemaBoundary {
         ),
       );
     } else job.resolve(verdict!);
+  }
+  private timeout(slot: Slot, job: Job): void {
+    const now = performance.now();
+    this.remove(slot, 'schema_evaluation_timeout');
+    reportTimeout(job, now);
   }
   private remove(slot: Slot, code: SchemaFailureCode): void {
     if (!this.slots.delete(slot)) return;

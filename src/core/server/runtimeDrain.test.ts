@@ -56,6 +56,28 @@ describe('RuntimeAdmission', () => {
 });
 
 describe('RuntimeReplacementDrain', () => {
+  it('distinguishes a requested close from worker-confirmed closure across drain attempts', async () => {
+    vi.useFakeTimers();
+    const { gate, drain, ports } = fixture();
+    const ack = deferred<ReturnType<RuntimeAdmission['snapshot']>>();
+    ports.close.mockImplementationOnce(() => ack.promise);
+    const preparing = drain.prepare('first', 'digest', 300);
+    expect(drain.admissionConfirmedClosed).toBe(false);
+    const release = gate.begin(); // New work can still arrive during the close IPC.
+    expect(drain.status('first').state).toBe('draining');
+    expect(drain.admissionConfirmedClosed).toBe(false);
+    ack.resolve(gate.close());
+    await expect(preparing).resolves.toMatchObject({ state: 'draining', active: 1 });
+    expect(drain.admissionConfirmedClosed).toBe(true);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(drain.admissionConfirmedClosed).toBe(false);
+    release();
+    await drain.prepare('second', 'digest');
+    expect(drain.admissionConfirmedClosed).toBe(true);
+    drain.workerExited();
+    expect(drain.admissionConfirmedClosed).toBe(false);
+  });
+
   it('rejects new work, allows active completion, and expires even after fully drained', async () => {
     vi.useFakeTimers();
     const { gate, drain, ports } = fixture();

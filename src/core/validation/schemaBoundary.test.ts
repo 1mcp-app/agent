@@ -1,5 +1,7 @@
 import { Worker } from 'node:worker_threads';
 
+import logger from '@src/logger/logger.js';
+
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { SCHEMA_LIMITS, SchemaBoundary } from './schemaBoundary.js';
@@ -12,15 +14,33 @@ vi.mock('node:worker_threads', async (importOriginal) => {
 
 const binding = { routeKey: 'server/tool', generation: '1' };
 const pools: SchemaBoundary[] = [];
-const pool = () => {
-  const boundary = new SchemaBoundary(1);
+const pool = (workerCount = 1) => {
+  const boundary = new SchemaBoundary(workerCount);
   pools.push(boundary);
   return boundary;
 };
 afterEach(async () => {
+  vi.restoreAllMocks();
   await Promise.all(pools.splice(0).map((item) => item.shutdown()));
 });
 describe('isolated schema boundary', () => {
+  it('keeps serial admission and evaluation on one warm worker and grows only for concurrent demand', async () => {
+    vi.mocked(Worker).mockClear();
+    const boundary = pool(4);
+    const contract = await boundary.admit({ type: 'number' }, binding);
+    expect(Worker).toHaveBeenCalledTimes(1);
+    await expect(boundary.evaluate(contract, 1, binding)).resolves.toEqual({ valid: true });
+    await expect(boundary.evaluate(contract, 'invalid', binding)).rejects.toThrow('schema_input_invalid');
+    expect(Worker).toHaveBeenCalledTimes(1);
+
+    const pair = [boundary.evaluate(contract, 1, binding), boundary.evaluate(contract, 2, binding)];
+    expect(Worker).toHaveBeenCalledTimes(2);
+    await Promise.all(pair);
+    const burst = Array.from({ length: 8 }, (_, i) => boundary.evaluate(contract, i, binding));
+    expect(Worker).toHaveBeenCalledTimes(4);
+    expect(await Promise.all(burst)).toEqual(Array(8).fill({ valid: true }));
+  });
+
   it('accepts an explicit root id equal to the internal resolution base', async () => {
     const boundary = pool();
     const contract = await boundary.admit({ $id: 'https://schema.invalid/', type: 'number' }, binding);
@@ -77,12 +97,20 @@ describe('isolated schema boundary', () => {
   it('bounds hostile regex execution without blocking the main event loop, then recovers', async () => {
     const boundary = pool();
     const contract = await boundary.admit({ type: 'string', pattern: '^(a+)+$' }, binding);
+    const warn = vi.spyOn(logger, 'warn');
     let ticks = 0;
     const timer = setInterval(() => ticks++, 5);
     await expect(boundary.evaluate(contract, 'a'.repeat(35) + '!', binding)).rejects.toThrow(
       'schema_evaluation_timeout',
     );
     clearInterval(timer);
+    expect(warn).toHaveBeenCalledWith('schema.validation.timeout', {
+      operation: 'evaluate',
+      phase: 'evaluate',
+      queueMs: expect.any(Number),
+      compileMs: expect.any(Number),
+      evaluateMs: expect.any(Number),
+    });
     expect(ticks).toBeGreaterThan(1);
     const healthy = await boundary.admit({ type: 'number' }, binding);
     expect(await boundary.evaluate(healthy, 3, binding)).toEqual({ valid: true });
@@ -259,6 +287,7 @@ describe('accepted schema safety limits', () => {
     });
 
     it('rejects the queued admission at its original deadline, whatever the retries', async () => {
+      const warn = vi.spyOn(logger, 'warn');
       vi.mocked(Worker).mockImplementation(spawnFailure);
       const settled = vi.fn();
       const admission = pool().admit({ type: 'object' }, binding);
@@ -271,6 +300,29 @@ describe('accepted schema safety limits', () => {
       await vi.advanceTimersByTimeAsync(1);
       expect(settled).toHaveBeenCalledOnce();
       await expect(admission).rejects.toMatchObject({ code: 'schema_evaluation_unavailable', retryable: true });
+      expect(warn).toHaveBeenCalledWith('schema.validation.timeout', {
+        operation: 'compile',
+        phase: 'queue',
+        queueMs: expect.any(Number),
+      });
+    });
+  });
+  it('distinguishes a missing compiled acknowledgement from slow evaluation without logging job data', async () => {
+    const boundary = pool();
+    const contract = await boundary.admit({ type: 'string', title: 'private schema' }, binding);
+    const warn = vi.spyOn(logger, 'warn');
+    const worker = vi.mocked(Worker).mock.results.at(-1)!.value as Worker;
+    vi.spyOn(worker, 'postMessage').mockImplementationOnce(() => {});
+    await expect(boundary.evaluate(contract, 'private instance', binding)).rejects.toMatchObject({
+      code: 'schema_evaluation_timeout',
+      retryable: true,
+      phase: 'input',
+    });
+    expect(warn).toHaveBeenCalledWith('schema.validation.timeout', {
+      operation: 'evaluate',
+      phase: 'compile',
+      queueMs: expect.any(Number),
+      compileMs: expect.any(Number),
     });
   });
   it('recovers after an unexpected worker exit and a running cancellation', async () => {

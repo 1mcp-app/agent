@@ -518,6 +518,7 @@ export async function runCooperativeSupervisor(): Promise<void> {
           digest: runtimeDigest,
           supervisorPid: process.pid,
           state: currentState(),
+          ...(worker && admissionClosed ? { workerAdmissionClosed: drain.admissionConfirmedClosed } : {}),
         } satisfies RuntimeControlDescription;
       case 'prepare-replacement': {
         const input = prepareSchema.parse(payload);

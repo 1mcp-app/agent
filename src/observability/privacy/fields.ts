@@ -130,6 +130,8 @@ export const CLOSED_VALUES = {
     'other',
   ],
   processPlatform: ['linux', 'darwin', 'win32', 'other'],
+  schemaOperation: ['compile', 'evaluate', 'other'],
+  schemaTimeoutPhase: ['queue', 'compile', 'evaluate', 'other'],
   processEvidenceCode: [
     'ETIMEDOUT',
     'ENOENT',
