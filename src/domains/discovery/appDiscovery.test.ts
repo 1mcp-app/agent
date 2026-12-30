@@ -1,9 +1,10 @@
 import fs from 'fs';
 import path from 'path';
 
+import JSON5 from 'json5';
 import { describe, expect, it } from 'vitest';
 
-import { checkConsolidationStatus } from './appDiscovery.js';
+import { checkConsolidationStatus, consolidateConfigText } from './appDiscovery.js';
 
 describe('appDiscovery', () => {
   describe('discoverAppConfigs', () => {
@@ -167,6 +168,70 @@ describe('appDiscovery', () => {
       } finally {
         fs.rmSync(testDir, { recursive: true, force: true });
       }
+    });
+  });
+
+  describe('consolidateConfigText', () => {
+    const url = 'http://127.0.0.1:3050/mcp';
+    const imported = (...names: string[]) => names.map((name) => ({ name, command: 'node' }));
+
+    it('should keep other VS Code settings, comments and formatting', () => {
+      const settings = `{
+    // my editor settings
+    "editor.fontSize": 14, /* px */
+    "mcp.servers": {
+        "echo": { "command": "node" }
+    },
+    "files.exclude": { "**/dist": true }, // trailing comma is allowed here
+}
+`;
+
+      const result = consolidateConfigText(settings, 'vscode', url, imported('echo'));
+
+      expect(result).toContain('    // my editor settings\n    "editor.fontSize": 14, /* px */\n');
+      expect(result).toContain('    "files.exclude": { "**/dist": true }, // trailing comma is allowed here\n}\n');
+      expect(JSON5.parse(result)).toEqual({
+        'editor.fontSize': 14,
+        'mcp.servers': { '1mcp': { url } },
+        'files.exclude': { '**/dist': true },
+      });
+    });
+
+    it('should add the 1mcp section when the settings have no servers', () => {
+      const result = consolidateConfigText('{\n  "editor.fontSize": 14\n}\n', 'vscode', url, []);
+
+      expect(JSON.parse(result)).toEqual({ 'editor.fontSize': 14, 'mcp.servers': { '1mcp': { url } } });
+    });
+
+    it('should remove imported servers stored under another section key', () => {
+      const config = JSON.stringify({ servers: { echo: { command: 'node' } }, theme: 'dark' });
+
+      const result = consolidateConfigText(config, 'cursor', url, imported('echo'));
+
+      expect(JSON.parse(result)).toEqual({ theme: 'dark', mcpServers: { '1mcp': { url } } });
+    });
+
+    it('should remove imported servers stored at the top level', () => {
+      const config = JSON.stringify({ echo: { command: 'node' }, version: 1 });
+
+      const result = consolidateConfigText(config, 'claude-code', url, imported('echo'));
+
+      expect(JSON.parse(result)).toEqual({ version: 1, mcpServers: { '1mcp': { url } } });
+    });
+
+    it.each(['{}', '[]', 'null'])('should write only the 1mcp section when the file holds %s', (config) => {
+      const result = consolidateConfigText(config, 'claude-code', url, []);
+
+      expect(JSON.parse(result)).toEqual({ mcpServers: { '1mcp': { url } } });
+    });
+
+    it('should keep Windows line endings', () => {
+      const config = '{\r\n  "theme": "dark",\r\n  "mcpServers": {}\r\n}\r\n';
+
+      const result = consolidateConfigText(config, 'gemini-code', url, []);
+
+      expect(result.replaceAll('\r\n', '')).not.toContain('\n');
+      expect(JSON.parse(result)).toEqual({ theme: 'dark', mcpServers: { '1mcp': { url } } });
     });
   });
 });

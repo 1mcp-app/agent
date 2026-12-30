@@ -17,7 +17,7 @@ head:
 
 Consolidates MCP servers from desktop applications into 1MCP.
 
-This command extracts MCP server configurations from an application's config file, imports them into your 1MCP configuration, and replaces the app's config with a single connection to your 1MCP server.
+This command extracts MCP server configurations from an application's config file, imports them into your 1MCP configuration, and replaces them in the app's config with a single connection to your 1MCP server. Other settings in the file, such as editor preferences in a VS Code `settings.json`, are kept.
 
 For a complete overview of the consolidation workflow, supported applications, and best practices, see the **[App Consolidation Guide](/guide/integrations/app-consolidation)**.
 
