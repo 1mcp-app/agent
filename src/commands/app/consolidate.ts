@@ -10,9 +10,9 @@ import { MCPServerParams } from '@src/core/types/index.js';
 import { createBackup, withFileLock } from '@src/domains/backup/backupManager.js';
 import {
   checkConsolidationStatus,
+  consolidateConfigText,
   discoverAppConfigs,
   extractAndFilterServers,
-  generateAppConfig,
   handleMultipleConfigs,
   type MCPServerConfig,
 } from '@src/domains/discovery/appDiscovery.js';
@@ -406,11 +406,9 @@ async function consolidateApp(
         await importServersTo1mcp(servers);
       }
 
-      // Generate new config
-      const newConfig = generateAppConfig(appName, serverUrl);
-
-      // Write new configuration
-      fs.writeFileSync(targetConfig.path, JSON.stringify(newConfig, null, 2));
+      // Replace the MCP servers and keep the app's other settings
+      const currentConfig = fs.readFileSync(targetConfig.path, 'utf8');
+      fs.writeFileSync(targetConfig.path, consolidateConfigText(currentConfig, appName, serverUrl));
     } catch (error) {
       // Rollback on failure
       fs.copyFileSync(backup.backupPath, backup.originalPath);

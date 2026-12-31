@@ -1,8 +1,10 @@
 import fs from 'fs';
+import { isDeepStrictEqual } from 'util';
 
 import { getAppConfigPaths, getAppPreset, isAppConfigurable } from '@src/domains/discovery/appPresets.js';
 
 import JSON5 from 'json5';
+import { applyEdits, type JSONPath, modify } from 'jsonc-parser';
 
 /**
  * Desktop application configuration discovery and validation.
@@ -194,6 +196,11 @@ function detectConsolidationPattern(config: unknown): {
   return { isConsolidated: false };
 }
 
+function parseConfigText(content: string, format: string): unknown {
+  // For VS Code settings, use JSON5 parser to handle comments
+  return format === 'vscode' ? JSON5.parse(content) : JSON.parse(content);
+}
+
 /**
  * Analyze a single configuration file
  */
@@ -237,8 +244,7 @@ async function analyzeConfigFile(
     let parsedContent: unknown;
 
     try {
-      // For VS Code settings, use JSON5 parser to handle comments
-      parsedContent = format === 'vscode' ? JSON5.parse(content) : JSON.parse(content);
+      parsedContent = parseConfigText(content, format);
     } catch (parseError) {
       return {
         servers: [],
@@ -271,6 +277,23 @@ async function analyzeConfigFile(
 }
 
 /**
+ * Keys that can hold the MCP servers, in lookup order
+ */
+const SERVER_SECTION_KEYS: Record<string, string[]> = {
+  'claude-desktop': ['mcpServers'],
+  // VS Code stores MCP servers in settings.json under extension-specific keys
+  vscode: ['mcp.servers', 'mcpServers', 'claude.mcpServers', 'cline.mcpServers', 'continue.mcpServers'],
+  cursor: ['servers', 'mcpServers'],
+  generic: ['servers', 'mcpServers'],
+};
+const DEFAULT_SERVER_SECTION_KEYS = ['mcpServers', 'servers'];
+
+function findServerSectionKey(config: Record<string, unknown>, format: string): string | undefined {
+  const keys = SERVER_SECTION_KEYS[format] ?? DEFAULT_SERVER_SECTION_KEYS;
+  return keys.find((key) => config[key]);
+}
+
+/**
  * Extract MCP server configurations from parsed config based on format
  */
 function extractServersFromConfig(config: unknown, format: string): MCPServerConfig[] {
@@ -284,32 +307,10 @@ function extractServersFromConfig(config: unknown, format: string): MCPServerCon
   const configObj = config as Record<string, unknown>;
 
   try {
-    let mcpSection: unknown;
-
-    switch (format) {
-      case 'claude-desktop':
-        mcpSection = configObj.mcpServers || {};
-        break;
-      case 'vscode':
-        // VS Code stores MCP servers in settings.json under extension-specific keys
-        // Common patterns: mcp.servers, mcpServers, or extension-specific keys
-        mcpSection =
-          configObj['mcp.servers'] ||
-          configObj.mcpServers ||
-          configObj['claude.mcpServers'] ||
-          configObj['cline.mcpServers'] ||
-          configObj['continue.mcpServers'] ||
-          {};
-        break;
-      case 'cursor':
-        mcpSection = configObj.servers || configObj.mcpServers || {};
-        break;
-      case 'generic':
-        mcpSection = configObj.servers || configObj.mcpServers || configObj;
-        break;
-      default:
-        mcpSection = configObj.mcpServers || configObj.servers || {};
-    }
+    const sectionKey = findServerSectionKey(configObj, format);
+    // A generic config without a server section can be a bare map of servers
+    const fallbackSection = format === 'generic' ? configObj : {};
+    const mcpSection = sectionKey ? configObj[sectionKey] : fallbackSection;
 
     // Type guard to ensure mcpSection is an object
     if (!mcpSection || typeof mcpSection !== 'object') {
@@ -502,4 +503,63 @@ export async function discoverInstalledApps(): Promise<{
     configurable: configurableApps,
     manualOnly: manualOnlyApps,
   };
+}
+
+/**
+ * Names of the MCP servers in a config that is a bare map of servers, 1mcp entries included
+ */
+function findBareServerKeys(config: Record<string, unknown>, format: string): string[] {
+  if (format !== 'generic') {
+    return [];
+  }
+  return Object.keys(config).filter((key) => {
+    const entry = config[key] as Record<string, unknown> | null;
+    return typeof entry === 'object' && entry !== null && Boolean(entry.command || entry.url);
+  });
+}
+
+/**
+ * Replace the MCP server section of an app config with the 1mcp entry.
+ *
+ * Edits the file's text, so every other setting, comment and the formatting stay as they are.
+ * Text the editor cannot handle (JSON5-only syntax, duplicate keys) is written again as plain
+ * JSON: the other settings are kept, comments are not.
+ */
+export function consolidateConfigText(text: string, appName: string, url: string): string {
+  const newSections = generateAppConfig(appName, url);
+  const format = getAppPreset(appName)!.configFormat;
+  const config = parseConfigText(text, format);
+  if (!config || typeof config !== 'object' || Array.isArray(config)) {
+    return JSON.stringify(newSections, null, 2);
+  }
+
+  const configObj = config as Record<string, unknown>;
+  const sectionKey = findServerSectionKey(configObj, format);
+  const serverKeys = sectionKey ? [sectionKey] : findBareServerKeys(configObj, format);
+  const staleKeys = serverKeys.filter((key) => !(key in newSections));
+
+  const expected = { ...configObj, ...newSections };
+  for (const key of staleKeys) {
+    delete expected[key];
+  }
+
+  const formattingOptions = { insertSpaces: true, tabSize: 2, eol: text.includes('\r\n') ? '\r\n' : '\n' };
+  const edit = (current: string, jsonPath: JSONPath, value: unknown) =>
+    applyEdits(current, modify(current, jsonPath, value, { formattingOptions }));
+
+  try {
+    let result = text;
+    for (const [key, value] of Object.entries(newSections)) {
+      result = edit(result, [key], value);
+    }
+    for (const key of staleKeys) {
+      result = edit(result, [key], undefined);
+    }
+    if (isDeepStrictEqual(parseConfigText(result, format), expected)) {
+      return result;
+    }
+  } catch {
+    // The edited text is not valid: fall through to plain JSON
+  }
+  return JSON.stringify(expected, null, 2);
 }
