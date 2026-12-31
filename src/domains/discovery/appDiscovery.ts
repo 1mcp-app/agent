@@ -1,4 +1,5 @@
 import fs from 'fs';
+import { isDeepStrictEqual } from 'util';
 
 import { getAppConfigPaths, getAppPreset, isAppConfigurable } from '@src/domains/discovery/appPresets.js';
 
@@ -505,16 +506,26 @@ export async function discoverInstalledApps(): Promise<{
 }
 
 /**
+ * Names of the MCP servers in a config that is a bare map of servers, 1mcp entries included
+ */
+function findBareServerKeys(config: Record<string, unknown>, format: string): string[] {
+  if (format !== 'generic') {
+    return [];
+  }
+  return Object.keys(config).filter((key) => {
+    const entry = config[key] as Record<string, unknown> | null;
+    return typeof entry === 'object' && entry !== null && Boolean(entry.command || entry.url);
+  });
+}
+
+/**
  * Replace the MCP server section of an app config with the 1mcp entry.
  *
- * Works on the file's text, so every other setting, comment and the formatting stay as they are.
+ * Edits the file's text, so every other setting, comment and the formatting stay as they are.
+ * Text the editor cannot handle (JSON5-only syntax, duplicate keys) is written again as plain
+ * JSON: the other settings are kept, comments are not.
  */
-export function consolidateConfigText(
-  text: string,
-  appName: string,
-  url: string,
-  importedServers: MCPServerConfig[],
-): string {
+export function consolidateConfigText(text: string, appName: string, url: string): string {
   const newSections = generateAppConfig(appName, url);
   const format = getAppPreset(appName)!.configFormat;
   const config = parseConfigText(text, format);
@@ -524,20 +535,31 @@ export function consolidateConfigText(
 
   const configObj = config as Record<string, unknown>;
   const sectionKey = findServerSectionKey(configObj, format);
-  // Without a section, the servers were read from the top level of the file
-  const importedKeys = sectionKey ? [sectionKey] : importedServers.map((server) => server.name);
-  const staleKeys = importedKeys.filter((key) => key in configObj && !(key in newSections));
+  const serverKeys = sectionKey ? [sectionKey] : findBareServerKeys(configObj, format);
+  const staleKeys = serverKeys.filter((key) => !(key in newSections));
+
+  const expected = { ...configObj, ...newSections };
+  for (const key of staleKeys) {
+    delete expected[key];
+  }
 
   const formattingOptions = { insertSpaces: true, tabSize: 2, eol: text.includes('\r\n') ? '\r\n' : '\n' };
   const edit = (current: string, jsonPath: JSONPath, value: unknown) =>
     applyEdits(current, modify(current, jsonPath, value, { formattingOptions }));
 
-  let result = text;
-  for (const [key, value] of Object.entries(newSections)) {
-    result = edit(result, [key], value);
+  try {
+    let result = text;
+    for (const [key, value] of Object.entries(newSections)) {
+      result = edit(result, [key], value);
+    }
+    for (const key of staleKeys) {
+      result = edit(result, [key], undefined);
+    }
+    if (isDeepStrictEqual(parseConfigText(result, format), expected)) {
+      return result;
+    }
+  } catch {
+    // The edited text is not valid: fall through to plain JSON
   }
-  for (const key of staleKeys) {
-    result = edit(result, [key], undefined);
-  }
-  return result;
+  return JSON.stringify(expected, null, 2);
 }

@@ -408,7 +408,7 @@ async function consolidateApp(
 
       // Replace the MCP servers and keep the app's other settings
       const currentConfig = fs.readFileSync(targetConfig.path, 'utf8');
-      fs.writeFileSync(targetConfig.path, consolidateConfigText(currentConfig, appName, serverUrl, servers));
+      fs.writeFileSync(targetConfig.path, consolidateConfigText(currentConfig, appName, serverUrl));
     } catch (error) {
       // Rollback on failure
       fs.copyFileSync(backup.backupPath, backup.originalPath);
